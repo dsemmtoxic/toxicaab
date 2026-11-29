@@ -7,7 +7,9 @@ import android.graphics.Path;
 import android.graphics.Point;
 import android.graphics.Rect;
 import android.graphics.RectF;
+import android.os.SystemClock;
 import android.view.Gravity;
+import android.view.MotionEvent;
 import android.view.View;
 import android.view.ViewTreeObserver;
 import android.widget.FrameLayout;
@@ -15,6 +17,7 @@ import android.widget.ScrollView;
 import java.util.function.Consumer;
 
 final class TutorialSpotlight extends FrameLayout {
+    private static final long INPUT_DELAY_MS = 500L;
     private final View target;
     private final View card;
     private final ScrollView cardScroll;
@@ -24,6 +27,7 @@ final class TutorialSpotlight extends FrameLayout {
     private final int accent;
     private final Consumer<TutorialSpotlight> anchorLost;
     private final ViewTreeObserver.OnPreDrawListener layoutCard = this::positionCard;
+    private long inputReadyAt = Long.MAX_VALUE;
 
     TutorialSpotlight(Context context, View target, View card, int accent, Consumer<TutorialSpotlight> anchorLost) {
         super(context);
@@ -95,6 +99,7 @@ final class TutorialSpotlight extends FrameLayout {
 
     @Override protected void onDraw(Canvas canvas) {
         if (highlight.isEmpty()) return;
+        if (inputReadyAt == Long.MAX_VALUE) inputReadyAt = SystemClock.uptimeMillis() + INPUT_DELAY_MS;
         float radius = dp(12);
         shade.rewind();
         shade.setFillType(Path.FillType.EVEN_ODD);
@@ -107,6 +112,15 @@ final class TutorialSpotlight extends FrameLayout {
         paint.setStrokeWidth(dp(2));
         paint.setColor(accent);
         canvas.drawRoundRect(highlight, radius, radius, paint);
+    }
+
+    boolean acceptsActions() {
+        return SystemClock.uptimeMillis() >= inputReadyAt;
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent event) {
+        // An early press remains ignored even if the finger is released after the delay.
+        return event.getDownTime() < inputReadyAt || super.dispatchTouchEvent(event);
     }
 
     static Rect visibleBounds(View host, View target) {

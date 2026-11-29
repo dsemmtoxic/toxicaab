@@ -10,6 +10,7 @@ final class ProfileResult {
     boolean friendsLoadFailed, removedFriendsLoadFailed, badgesLoadFailed;
     int searchToken = 0;
     long snapshotVersion = 0L;
+    volatile long friendsPageVersion, removedFriendsPageVersion;
     final IdentityHashMap<ArrayList<JSONObject>, String> recordSignatures = new IdentityHashMap<>();
     String searchedNick = "", uniqueId = "", name = "", motto = "", figure = "", memberSince = "", lastAccess = "", level = "", starGems = "", totalBadges = "", hotelKey = "br";
     boolean online = false, privateProfile = false, banned = false;
@@ -29,7 +30,8 @@ final class ProfileResult {
     int badgesNextPage = 0, badgesTotal = 0, badgesTabPage = 1;
     boolean photosHasMore = false, stylesHasMore = false;
     volatile boolean photosLoading = false, stylesLoading = false;
-    boolean removedFriendsHasMore = false, removedFriendsLoading = false, removedFriendsDataAvailable = false, friendsHasMore = false, friendsLoading = false, friendsPagedMode = false, friendsTabShowingRemoved = false, friendsTabSelectionTouched = false;
+    volatile boolean friendsLoading, removedFriendsLoading;
+    boolean removedFriendsHasMore = false, removedFriendsDataAvailable = false, friendsHasMore = false, friendsPagedMode = false, friendsTabShowingRemoved = false, friendsTabSelectionTouched = false;
     boolean badgesHasMore = false, badgesLoading = false, badgesPagedMode = false, hideAchievementBadges = true;
     boolean officialProfileAttempted = false, officialPhotosAttempted = false, officialPhotosSucceeded = false, photosFromOfficial = false, stylesFromComplement = false, stylesRemotePaged = false, friendsDatesReady = false;
 }

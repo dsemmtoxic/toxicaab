@@ -238,6 +238,7 @@ public class MainActivity extends Activity {
     private static final long HABBODEX_PROBE_TIMEOUT_MS = 3_500L;
     private static final long HABBODEX_FEED_TIMEOUT_MS = 4_000L;
     private static final long HABBODEX_MINI_PROFILE_TIMEOUT_MS = 4_500L;
+    private static final long HABBODEX_MINI_PROFILE_HISTORY_TIMEOUT_MS = 6_000L;
     private static final long HABBODEX_WEB_REQUEST_TIMEOUT_MS = 18_000L;
 
     private FrameLayout screen;
@@ -313,7 +314,6 @@ public class MainActivity extends Activity {
     private ProfileUiState pendingProfileRestore;
     private boolean restoringProfile;
     private int restoredPageLoads;
-    private boolean stoppedInBackground;
     private static final int PROFILE_RESUME_MAX_BYTES = 8 * 1024 * 1024;
     // Fonte viva do perfil atual. Estados de UI que mudam durante um carregamento
     // progressivo também são gravados aqui, evitando que um snapshot posterior
@@ -481,8 +481,7 @@ public class MainActivity extends Activity {
     private static final long OPENING_TIMEOUT_MS = 9_000L;
     private OpeningLoad openingLoad;
     private FrameLayout openingHost;
-    private LogoLoadingView openingSplash, resumeSplash;
-    private Dialog resumeSplashWindow;
+    private LogoLoadingView openingSplash;
     private boolean openingReleasing;
     private final Runnable openingTimeout = this::reachOpeningDeadline;
     private JSONObject visualFigureDataCache = null;
@@ -1494,86 +1493,12 @@ public class MainActivity extends Activity {
 
 
 
-    @Override protected void onStart() {
-        super.onStart();
-        if (!stoppedInBackground || !startupComplete || openingLoad != null || screen == null) return;
-        showResumeSplash();
-    }
-
-    private void showResumeSplash() {
-        resumeSplash = new LogoLoadingView();
-        screen.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
-        boolean overDialog = appDialogs.stream().anyMatch(dialog -> dialog != null && dialog.isShowing());
-        if (overDialog) {
-            Dialog splashWindow = new Dialog(this, R.style.AppTheme);
-            resumeSplashWindow = splashWindow;
-            splashWindow.setCancelable(false);
-            splashWindow.setContentView(resumeSplash);
-            Window window = splashWindow.getWindow();
-            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
-            window.setWindowAnimations(0);
-            applySafeAreaInsets(window, resumeSplash);
-            splashWindow.show();
-            window.setLayout(-1, -1);
-        } else {
-            FrameLayout content = findViewById(android.R.id.content);
-            content.addView(resumeSplash, new FrameLayout.LayoutParams(-1, -1));
-            applySafeAreaInsets(getWindow(), resumeSplash);
-        }
-        resumeSplash.setProgress(25);
-    }
-
     @Override protected void onResume() {
         super.onResume();
         appInForeground = true;
-        if (stoppedInBackground && habbodexAvailable) {
-            habbodexProbeFailures = 0;
-            nextHabbodexProbeAtMs = 0L;
-        }
-        stoppedInBackground = false;
         FavoriteRefreshCoordinator.foreground = true;
         backNavigation.install(this, this::handleAppBack);
-        if (!startupComplete) return;
-        LogoLoadingView splash = resumeSplash;
-        if (splash == null) resumeMainActivity();
-        else androidx.core.view.OneShotPreDrawListener.add(splash, () ->
-                splash.postOnAnimation(() -> resumeWithSplash(splash)));
-    }
-
-    private void resumeWithSplash(LogoLoadingView splash) {
-        if (!appInForeground || activityDestroyed || resumeSplash != splash) return;
-        resumeMainActivity();
-        splash.setProgress(65);
-        androidx.core.view.OneShotPreDrawListener.add(splash, () -> splash.postOnAnimation(() -> {
-            if (!appInForeground || activityDestroyed || resumeSplash != splash) return;
-            splash.setProgress(100);
-            if (animationsEnabled()) {
-                splash.animate().setStartDelay(160L).alpha(0f).setDuration(140L)
-                        .withEndAction(() -> finishResumeSplash(splash)).start();
-            } else finishResumeSplash(splash);
-        }));
-    }
-
-    private void finishResumeSplash(LogoLoadingView splash) {
-        if (resumeSplash != splash) return;
-        clearResumeSplash();
-        if (!appInForeground || activityDestroyed) return;
-        maybeShowReconnectNotice();
-        if (accessGateReason != AccessGateReason.NONE) showAccessGate(accessGateReason);
-        resumeHomeInteractions();
-    }
-
-    private void clearResumeSplash() {
-        if (resumeSplash == null) return;
-        resumeSplash.animate().cancel();
-        if (resumeSplashWindow == null) detachViewFromParent(resumeSplash);
-        else {
-            resumeSplashWindow.dismiss();
-            resumeSplashWindow = null;
-        }
-        resumeSplash = null;
-        if (screen != null) screen.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        if (startupComplete) resumeMainActivity();
     }
 
     private void resumeMainActivity() {
@@ -1592,7 +1517,7 @@ public class MainActivity extends Activity {
         refreshSponsors();
         updateHotelPhotoFeed();
         checkFavoriteOnlineNotifications();
-        if (openingLoad == null && resumeSplash == null) resumeHomeInteractions();
+        if (openingLoad == null) resumeHomeInteractions();
     }
 
     private void resumeHomeInteractions() {
@@ -1618,12 +1543,6 @@ public class MainActivity extends Activity {
         uiHandler.removeCallbacks(profileTutorialCheck);
         startFavoriteOnlineWatcher();
         super.onPause();
-    }
-
-    @Override protected void onStop() {
-        stoppedInBackground = true;
-        clearResumeSplash();
-        super.onStop();
     }
 
     @Override public void onWindowFocusChanged(boolean hasFocus) {
@@ -1758,7 +1677,7 @@ public class MainActivity extends Activity {
             if (!profile.friendsLoading && !profile.removedFriendsLoading) {
                 restoredPageLoads++;
                 uiHandler.post(() -> { if (pendingProfileRestore != state) return;
-                    if (state.removed) loadMoreRemovedFriends(profile); else loadMoreFriends(profile); });
+                    loadMoreFriendPage(profile, state.removed); });
             }
             return;
         }
@@ -1804,7 +1723,6 @@ public class MainActivity extends Activity {
         dismissReconnectNotice();
         stopReconnectAnimation();
         if (openingSplash != null) openingSplash.animate().cancel();
-        clearResumeSplash();
         clearHotelPhotoFeed();
         if (profileProgressAnimator != null) profileProgressAnimator.cancel();
         dismissAppDialogs();
@@ -2035,7 +1953,7 @@ public class MainActivity extends Activity {
             dismissAccessGate();
             return;
         }
-        if (openingLoad != null || resumeSplash != null) {
+        if (openingLoad != null) {
             accessGateReason = reason;
             return;
         }
@@ -2467,7 +2385,7 @@ public class MainActivity extends Activity {
     }
 
     private void maybeShowReconnectNotice() {
-        if (reconnectNoticeShown || openingLoad != null || resumeSplash != null || !appInForeground || activityDestroyed
+        if (reconnectNoticeShown || openingLoad != null || !appInForeground || activityDestroyed
                 || reconnectButton == null || !reconnectButton.hasWindowFocus()
                 || reconnectButton.getVisibility() != View.VISIBLE
                 || !reconnectButton.getGlobalVisibleRect(new Rect())) return;
@@ -3794,7 +3712,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean canShowMainTutorial() {
-        return startupComplete && openingLoad == null && resumeSplash == null && appInForeground && !activityDestroyed
+        return startupComplete && openingLoad == null && appInForeground && !activityDestroyed
                 && screen != null && screen.hasWindowFocus()
                 && tutorialOverlayView == null && accessGateReason == AccessGateReason.NONE;
     }
@@ -3885,7 +3803,7 @@ public class MainActivity extends Activity {
         params.leftMargin = actions.getChildCount() == 0 ? 0 : dp(4);
         actions.addView(button, params);
         button.setOnClickListener(v -> {
-            if (tutorialOverlayView != overlay) return;
+            if (tutorialOverlayView != overlay || !overlay.acceptsActions()) return;
             dismissTutorialOverlay(overlay);
             callback.run();
         });
@@ -5174,7 +5092,7 @@ public class MainActivity extends Activity {
             synchronized (r) { putComplementSectionLocked(r, "previousNames", names.items); }
         }));
         jobs.add(new ProfileSectionLoad(R.string.loading_styles_friends, () -> {
-            PageResult page = fetchCriticalFriendsPage(id, 1, 100, true);
+            PageResult page = fetchCriticalFriendsPage(id, 1, 100);
             if (!isActiveToken(token) || !page.success || page.items.isEmpty()) return;
             synchronized (r) {
                 r.friends = page.items;
@@ -5739,8 +5657,7 @@ public class MainActivity extends Activity {
     private PageResult fetchCriticalFriendsPage(
             String uniqueId,
             int page,
-            int limit,
-            boolean requireItems
+            int limit
     ) {
         PageResult best = null;
         String url = habbodexListUrl(uniqueId, "friends", page, limit);
@@ -5749,9 +5666,7 @@ public class MainActivity extends Activity {
             PageResult candidate = fetchPage(uniqueId, "friends", "friends", page, limit);
             if (candidate != null && candidate.success) {
                 best = candidate;
-                boolean hasItems = candidate.items != null && !candidate.items.isEmpty();
-                boolean datesReady = hasItems && allFriendsHaveAddedDates(candidate.items);
-                if ((!requireItems && !hasItems) || datesReady) return candidate;
+                if (allFriendsHaveAddedDates(candidate.items)) return candidate;
             }
             if (attempt < 2) sleepCriticalRetry(attempt);
         }
@@ -7656,6 +7571,7 @@ public class MainActivity extends Activity {
         renderProfileSection("stats", r.online + ":" + r.lastAccess + ":" + r.memberSince + ":" + r.starGems + ":" + r.level
                 + ":" + profileLevelPercent(r) + theme, () -> addStats(r));
         renderProfileSection("friends", recordsSignature(r.friends) + ":" + recordsSignature(r.oldFriends)
+                + ":" + r.friendsPageVersion + ":" + r.removedFriendsPageVersion
                 + ":" + r.friendsTotal + ":" + r.removedFriendsTotal + ":" + r.friendsDatesReady
                 + ":" + r.friendsLoading + ":" + r.removedFriendsLoading + ":" + r.removedFriendsDataAvailable
                 + ":" + r.friendsLoadFailed + ":" + r.removedFriendsLoadFailed + ":" + r.friendsHasMore + ":" + r.removedFriendsHasMore
@@ -10602,128 +10518,103 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void loadMoreFriends(ProfileResult rendered) {
-        final ProfileResult r = livePaginationProfile(rendered);
-        if (r == null || r.friendsLoading || !r.friendsHasMore
-                || r.uniqueId == null || r.uniqueId.trim().isEmpty()) return;
-        final int token = boundProfileToken(r);
-        if (!isCurrentProfileResult(r, token)) return;
-        final int nextPage = r.friendsNextPage <= 1 ? 2 : r.friendsNextPage;
-        r.friendsLoading = true;
-        r.friendsLoadFailed = false;
-        if (activeRenderedProfile != null) activeRenderedProfile.friendsLoading = true;
+    private boolean loadMoreFriendPage(ProfileResult rendered, boolean removed) {
+        ProfileResult source = livePaginationProfile(rendered);
+        if (source == null || source.officialOnly || !habbodexAvailable || source.uniqueId.trim().isEmpty()) return false;
+        int token = boundProfileToken(source);
+        if (!isCurrentProfileResult(source, token)) return false;
+        int nextPage;
+        if (removed) {
+            if (source.removedFriendsLoading || rendered.removedFriendsLoading || !source.removedFriendsHasMore) return false;
+            nextPage = Math.max(2, source.removedFriendsNextPage);
+            source.removedFriendsLoadFailed = rendered.removedFriendsLoadFailed = false;
+            source.removedFriendsLoading = rendered.removedFriendsLoading = true;
+            rendered.removedFriendsPageVersion = ++source.removedFriendsPageVersion;
+        } else {
+            if (source.friendsLoading || rendered.friendsLoading || !source.friendsHasMore) return false;
+            nextPage = Math.max(2, source.friendsNextPage);
+            source.friendsLoadFailed = rendered.friendsLoadFailed = false;
+            source.friendsLoading = rendered.friendsLoading = true;
+            rendered.friendsPageVersion = ++source.friendsPageVersion;
+        }
+        String endpoint = removed ? "previous-friends" : "friends";
+        String key = removed ? "previousFriends" : "friends";
         profileRequestsExecutor.execute(() -> {
-            boolean succeeded = false;
-            try {
-                PageResult next = fetchCriticalFriendsPage(
-                        r.uniqueId,
-                        nextPage,
-                        100,
-                        false
-                );
-                if (!isCurrentProfileResult(r, token)
-                        || next == null
-                        || !next.success
-                        || next.items == null
-                        ) return;
-                if (next.items.isEmpty()) {
-                    if (!next.hasMore) { r.friendsHasMore = false; r.friendsNextPage = 0; succeeded = true; }
-                    return;
+            PageResult response = fetchPage(source.uniqueId, endpoint, key, nextPage, 100);
+            if (!isCurrentProfileResult(source, token)) return;
+            ProfileResult page;
+            synchronized (source) {
+                boolean succeeded = false;
+                try {
+                    succeeded = response.success && appendFriendPage(source, response, removed, nextPage);
+                } catch (RuntimeException error) {
+                    AppDiagnostics.failure(removed ? "removed_friends_page" : "friends_page", error);
                 }
-
-                synchronized (r) {
-                    ArrayList<JSONObject> officialFriends = r.officialProfile == null
-                            ? new ArrayList<>()
-                            : extractList(r.officialProfile, "friends");
-                    ArrayList<JSONObject> datedPage = mergeListsEnrichingPrimary(
-                            new ArrayList<>(next.items),
-                            officialFriends,
-                            false
-                    );
-                    int previousCount = r.friends.size();
-                    r.friends = mergeListsEnrichingPrimary(r.friends, datedPage, true);
-                    if (r.friends.size() == previousCount) {
-                        r.friendsHasMore = next.hasMore;
-                        r.friendsNextPage = next.hasMore ? nextPage : 0;
-                        succeeded = !next.hasMore;
-                        return;
-                    }
-                    r.friendsPagedMode = true;
-                    r.friendsDatesReady = !r.friends.isEmpty();
-                    if (next.total > 0) r.friendsTotal = Math.max(r.friendsTotal, next.total);
-                    if (!officialFriends.isEmpty()) r.friendsTotal = Math.max(r.friendsTotal, officialFriends.size());
-                    r.friendsNextPage = next.nextPage;
-                    r.friendsHasMore = next.hasMore
-                            || (r.friendsTotal > 0 && r.friends.size() < r.friendsTotal);
-                    if (r.friendsHasMore && r.friendsNextPage <= nextPage) {
-                        r.friendsNextPage = nextPage + 1;
-                    }
-                    reconcileProfileSources(r);
-                    enrichPhotoRoomInfo(r);
+                if (removed) {
+                    source.removedFriendsLoadFailed = !succeeded;
+                    source.removedFriendsLoading = false;
+                    source.removedFriendsPageVersion++;
+                } else {
+                    source.friendsLoadFailed = !succeeded;
+                    source.friendsLoading = false;
+                    source.friendsPageVersion++;
                 }
-                succeeded = true;
-            } catch (Exception error) {
-                AppDiagnostics.failure("friends_page", error);
-            } finally {
-                r.friendsLoading = false;
-                r.friendsLoadFailed = !succeeded;
-                publishPaginationResult(r, token);
+                page = ProfileSnapshots.friendPage(source, removed);
             }
+            runOnUiThread(() -> {
+                if (!isCurrentProfileResult(source, token) || activeRenderedProfile.officialOnly || !habbodexAvailable) return;
+                ProfileResult profile = activeRenderedProfile;
+                long applied = removed ? profile.removedFriendsPageVersion : profile.friendsPageVersion;
+                long received = removed ? page.removedFriendsPageVersion : page.friendsPageVersion;
+                if (profile != source && received <= applied) return;
+                ProfileStateMerger.updateFriendsPage(profile, page, removed);
+                ProfileUiState saved = pendingProfileRestore;
+                if (saved != null && saved.removed == removed && saved.matches(profile)) {
+                    profile.friendsTabPage = saved.friendsPage;
+                }
+                ProfileCollections collections = profileCollections;
+                if (collections != null && collections.redrawFriendsPage != null) {
+                    collections.redrawFriendsPage.accept(removed);
+                }
+                applyRestoredProfilePosition(profile);
+            });
         });
+        return true;
     }
 
-    private void loadMoreRemovedFriends(ProfileResult rendered) {
-        final ProfileResult r = livePaginationProfile(rendered);
-        if (r == null || r.removedFriendsLoading || !r.removedFriendsHasMore
-                || r.uniqueId == null || r.uniqueId.trim().isEmpty()) return;
-        final int token = boundProfileToken(r);
-        if (!isCurrentProfileResult(r, token)) return;
-        final int nextPage = r.removedFriendsNextPage <= 1 ? 2 : r.removedFriendsNextPage;
-        r.removedFriendsLoading = true;
-        r.removedFriendsLoadFailed = false;
-        if (activeRenderedProfile != null) activeRenderedProfile.removedFriendsLoading = true;
-        profileRequestsExecutor.execute(() -> {
-            boolean succeeded = false;
-            try {
-                PageResult next = fetchPage(
-                        r.uniqueId,
-                        "previous-friends",
-                        "previousFriends",
-                        nextPage,
-                        100
-                );
-                if (!isCurrentProfileResult(r, token) || next == null || !next.success) return;
-                if (next.items.isEmpty()) {
-                    if (!next.hasMore) { r.removedFriendsHasMore = false; r.removedFriendsNextPage = 0; succeeded = true; }
-                    return;
-                }
-                synchronized (r) {
-                    int previousCount = r.oldFriends.size();
-                    r.oldFriends = mergeLists(r.oldFriends, next.items);
-                    if (r.oldFriends.size() == previousCount) {
-                        r.removedFriendsHasMore = next.hasMore;
-                        r.removedFriendsNextPage = next.hasMore ? nextPage : 0;
-                        succeeded = !next.hasMore;
-                        return;
-                    }
-                    r.removedFriendsDataAvailable = true;
-                    if (next.total > 0) r.removedFriendsTotal = Math.max(r.removedFriendsTotal, next.total);
-                    r.removedFriendsNextPage = next.nextPage;
-                    r.removedFriendsHasMore = next.hasMore
-                            || (r.removedFriendsTotal > 0 && r.oldFriends.size() < r.removedFriendsTotal);
-                    if (r.removedFriendsHasMore && r.removedFriendsNextPage <= nextPage) {
-                        r.removedFriendsNextPage = nextPage + 1;
-                    }
-                }
-                succeeded = true;
-            } catch (Exception error) {
-                AppDiagnostics.failure("removed_friends_page", error);
-            } finally {
-                r.removedFriendsLoading = false;
-                r.removedFriendsLoadFailed = !succeeded;
-                publishPaginationResult(r, token);
+    private boolean appendFriendPage(ProfileResult profile, PageResult page, boolean removed, int requested) {
+        ArrayList<JSONObject> previous = removed ? profile.oldFriends : profile.friends;
+        ArrayList<JSONObject> combined = previous;
+        int total = Math.max(page.total, removed ? profile.removedFriendsTotal : profile.friendsTotal);
+        if (!page.items.isEmpty()) {
+            if (removed) {
+                combined = mergeLists(previous, page.items);
+            } else {
+                ArrayList<JSONObject> official = extractList(profile.officialProfile, "friends");
+                ArrayList<JSONObject> items = mergeListsEnrichingPrimary(page.items, official, false);
+                FriendRecords.applyCurrentPresence(items, official);
+                combined = mergeListsEnrichingPrimary(previous, items, true);
+                total = Math.max(total, official.size());
             }
-        });
+        }
+        // Keep the order of pages already shown, including when a new record has no date.
+        boolean added = combined.size() > previous.size();
+        boolean more = page.hasMore || (added && total > combined.size());
+        int next = more ? (added ? Math.max(page.nextPage, requested + 1) : requested) : 0;
+        if (removed) {
+            profile.oldFriends = combined;
+            profile.removedFriendsTotal = total;
+            profile.removedFriendsNextPage = next;
+            profile.removedFriendsHasMore = more;
+            profile.removedFriendsDataAvailable = true;
+        } else {
+            profile.friends = combined;
+            profile.friendsTotal = total;
+            profile.friendsNextPage = next;
+            profile.friendsHasMore = more;
+            if (added) profile.friendsPagedMode = profile.friendsDatesReady = true;
+        }
+        return added || !more;
     }
 
     private final class ProfileCollections {
@@ -10740,6 +10631,7 @@ public class MainActivity extends Activity {
         int deletedPhotosScrollX, pendingFriendsPage, pendingMottoIndex = -1;
         int roomsPage = 1;
         ProfilePagePosition pagePosition;
+        java.util.function.Consumer<Boolean> redrawFriendsPage;
         HabbodexProfilePage.Rarity rarity = HabbodexProfilePage.Rarity.ANY;
         HabbodexProfilePage.Sort sort = HabbodexProfilePage.Sort.LATEST;
 
@@ -11042,8 +10934,8 @@ public class MainActivity extends Activity {
                     list.page = list.requestedPage = selected;
                     draw.run();
                 } else if (!list.loading) collections.load(list, selected, perPage);
-                if (section == null) scrollMainToView(card, dp(12));
-            });
+                if (section == null && selected <= available) scrollMainToView(card, dp(12));
+            }, () -> list.loading && list.page >= available);
         }
         if (list.failed) collectionFailure(content, () -> {
             collections.load(list, list.requestedPage, perPage);
@@ -11117,10 +11009,7 @@ public class MainActivity extends Activity {
             boolean loading = removedSelected ? profile.removedFriendsLoading : profile.friendsLoading;
             boolean failed = removedSelected ? profile.removedFriendsLoadFailed : profile.friendsLoadFailed;
             boolean more = removedSelected ? profile.removedFriendsHasMore : profile.friendsHasMore;
-            Runnable loadMore = () -> {
-                if (profile.friendsTabShowingRemoved) loadMoreRemovedFriends(profile);
-                else loadMoreFriends(profile);
-            };
+            Runnable loadMore = () -> loadMoreFriendPage(profile, removedSelected);
             int available = loadedPages(data.size(), perPage);
             if (collections.pendingFriendsPage > 0) {
                 if (available >= collections.pendingFriendsPage) {
@@ -11148,18 +11037,26 @@ public class MainActivity extends Activity {
                     collections.pendingFriendsPage = 0;
                     profile.friendsTabPage = selected;
                     redraw[0].run();
-                } else if (!loading && collections.pendingFriendsPage == 0) {
+                } else if (loadMoreFriendPage(profile, removedSelected)) {
                     collections.pendingFriendsPage = selected;
-                    loadMore.run();
                 }
+            }, () -> page >= available && (removedSelected ? profile.removedFriendsLoading : profile.friendsLoading));
+            if (failed && !loading) collectionFailure(content, () -> {
+                loadMore.run();
+                redraw[0].run();
             });
-            if (failed && !loading) collectionFailure(content, loadMore);
         };
         collections.friends.redraw = () -> {
             if (card.isAttachedToWindow() && !profile.friendsTabShowingRemoved) redraw[0].run();
         };
         collections.removedFriends.redraw = () -> {
             if (card.isAttachedToWindow() && profile.friendsTabShowingRemoved) redraw[0].run();
+        };
+        collections.redrawFriendsPage = removedPage -> {
+            if (card.isAttachedToWindow() && profile.friendsTabShowingRemoved == removedPage
+                    && collections.friendSearch.isEmpty() && (removedPage || !collections.friendsOnlineOnly)) {
+                redraw[0].run();
+            }
         };
         current.setOnClickListener(v -> selectFriendTab(profile, false, redraw[0]));
         removed.setOnClickListener(v -> selectFriendTab(profile, true, redraw[0]));
@@ -11228,6 +11125,7 @@ public class MainActivity extends Activity {
         String date = removed
                 ? firstText(f, "removedAt", "leftAt", "date", "creationTime", "friendSince", "createdAt")
                 : firstText(f, "creationTime", "friendSince", "addedAt", "createdAt", "date");
+        Date activityDate = parseHabboDate(date);
 
         FrameLayout headWrap = new FrameLayout(this);
         card.addView(headWrap, new LinearLayout.LayoutParams(-1, dp(64)));
@@ -11239,7 +11137,7 @@ public class MainActivity extends Activity {
         headWrap.addView(head, hp);
         loadHeadImageForKnownProfile(head, fig, fid, nick, currentHotelKey);
 
-        if (isRecent(date)) {
+        if (isRecent(activityDate)) {
             TextView novo = text(newBadgeLabel(), 9, Color.WHITE, true);
             novo.setGravity(Gravity.CENTER);
             novo.setBackground(removed
@@ -11272,7 +11170,7 @@ public class MainActivity extends Activity {
         name.setIncludeFontPadding(true);
         card.addView(name, lp(-1,-2,0,2,0,6));
 
-        String formattedDate = niceDate(date);
+        String formattedDate = activityDate == null ? date : formatHabboDate(activityDate);
         if (!formattedDate.isEmpty()) {
             int dateColor = banned ? (lightTheme ? Color.BLACK : primaryTextColor()) : themeMutedColor();
             TextView d = text(formattedDate, 12, dateColor, false);
@@ -11290,6 +11188,7 @@ public class MainActivity extends Activity {
                 fig,
                 friendId,
                 banned,
+                f,
                 () -> openProfileReference(fname, friendId, fig, currentHotelKey)
         );
         if (livePresence && !removed && profileFriendTutorialTarget == null) profileFriendTutorialTarget = card;
@@ -11313,6 +11212,12 @@ public class MainActivity extends Activity {
 
     private void addCollectionPager(LinearLayout content, int page, int pages, boolean nextEnabled,
                                     ProfilePageSection section, java.util.function.IntConsumer selectPage) {
+        addCollectionPager(content, page, pages, nextEnabled, section, selectPage, () -> false);
+    }
+
+    private void addCollectionPager(LinearLayout content, int page, int pages, boolean nextEnabled,
+                                    ProfilePageSection section, java.util.function.IntConsumer selectPage,
+                                    java.util.function.BooleanSupplier waitingForNextPage) {
         if (pages <= 1) return;
         TextView label = text(tr(R.string.page_of, page, pages), 16, primaryTextColor(), true);
         label.setGravity(Gravity.CENTER);
@@ -11334,12 +11239,26 @@ public class MainActivity extends Activity {
         buttons.addView(current);
         TextView next = pageButton("›", nextEnabled);
         next.setContentDescription(t(R.string.profile_next_page));
+        FrameLayout nextSlot = new FrameLayout(this);
+        buttons.addView(nextSlot, next.getLayoutParams());
+        nextSlot.addView(next, new FrameLayout.LayoutParams(-1, -1));
+        Runnable showProgress = () -> {
+            if (!waitingForNextPage.getAsBoolean() || nextSlot.getChildCount() > 1) return;
+            next.setEnabled(false);
+            next.setText("");
+            next.setContentDescription(null);
+            ProgressBar progress = loadingSpinner(android.R.attr.progressBarStyleSmall);
+            progress.setIndeterminateTintList(ColorStateList.valueOf(accentTextColor()));
+            progress.setContentDescription(t(R.string.generic_loading));
+            nextSlot.addView(progress, new FrameLayout.LayoutParams(dp(18), dp(18), Gravity.CENTER));
+        };
         next.setOnClickListener(v -> {
             rememberProfilePagePosition(section, buttons);
             selectPage.accept(page + 1);
+            if (next.isAttachedToWindow()) showProgress.run();
         });
         next.setEnabled(nextEnabled);
-        buttons.addView(next);
+        showProgress.run();
         keepProfilePageInView(section, buttons);
     }
 
@@ -11349,12 +11268,14 @@ public class MainActivity extends Activity {
         final ScrollView scroll;
         final ProfilePageSection section;
         final int footerBottom;
+        final int scrollY;
         View pendingFooter;
 
         ProfilePagePosition(ScrollView scroll, ProfilePageSection section, int footerBottom) {
             this.scroll = scroll;
             this.section = section;
             this.footerBottom = footerBottom;
+            scrollY = scroll.getScrollY();
         }
     }
 
@@ -11391,11 +11312,14 @@ public class MainActivity extends Activity {
                 if (position.pendingFooter != buttons) return true;
                 if (profileCollections == collections && collections.pagePosition == position
                         && scroll == mainScroll && buttons.isAttachedToWindow()) {
-                    // The footer is a direct child of the result list, below the last row.
-                    int top = scroll.getPaddingTop() + dp(4);
-                    int bottom = scroll.getHeight() - scroll.getPaddingBottom() - dp(sectionPadding() + 12);
-                    int target = ProfileSectionsView.pagerBottomOffset(position.footerBottom, buttons.getBottom(), top, bottom);
-                    scroll.scrollBy(0, footerBottomInViewport(scroll, buttons) - target);
+                    // A scroll while the request was in flight takes precedence over the saved position.
+                    if (scroll.getScrollY() == position.scrollY && !mainScrollUserTouching) {
+                        int top = scroll.getPaddingTop() + dp(4);
+                        int bottom = scroll.getHeight() - scroll.getPaddingBottom() - dp(sectionPadding() + 12);
+                        int target = ProfileSectionsView.pagerBottomOffset(position.footerBottom, buttons.getBottom(), top, bottom);
+                        scroll.scrollBy(0, footerBottomInViewport(scroll, buttons) - target);
+                    }
+                    collections.pagePosition = null;
                 }
                 position.pendingFooter = null;
                 return true;
@@ -13283,7 +13207,7 @@ public class MainActivity extends Activity {
         return !habbodexAvailable;
     }
 
-    private enum HabbodexRequest { CHECK, LOOKUP, DATA, SUGGESTIONS, PHOTO_FEED, MINI_PROFILE }
+    private enum HabbodexRequest { CHECK, LOOKUP, DATA, SUGGESTIONS, PHOTO_FEED, MINI_PROFILE, MINI_PROFILE_HISTORY }
 
     private Object requestHabbodexLookup(String url) throws Exception {
         if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
@@ -13725,10 +13649,11 @@ public class MainActivity extends Activity {
             case CHECK: timeout = HABBODEX_PROBE_TIMEOUT_MS; break;
             case PHOTO_FEED: timeout = HABBODEX_FEED_TIMEOUT_MS; break;
             case MINI_PROFILE: timeout = HABBODEX_MINI_PROFILE_TIMEOUT_MS; break;
+            case MINI_PROFILE_HISTORY: timeout = HABBODEX_MINI_PROFILE_HISTORY_TIMEOUT_MS; break;
             case SUGGESTIONS: timeout = SUGGESTION_REQUEST_TIMEOUT_MS; break;
             default: timeout = HABBODEX_WEB_REQUEST_TIMEOUT_MS;
         }
-        // Sugestões têm um prazo próprio após a abertura da sessão web.
+        // Sugestões e histórico têm um prazo próprio após a abertura da sessão web.
         boolean shortRequest = request == HabbodexRequest.PHOTO_FEED || request == HabbodexRequest.MINI_PROFILE;
         long deadline = SystemClock.elapsedRealtime() + timeout;
         long sessionTimeout = shortRequest ? Math.min(timeout, HABBODEX_WEB_BOOT_TIMEOUT_MS)
@@ -14783,8 +14708,12 @@ public class MainActivity extends Activity {
         if (in == null || in.trim().isEmpty() || "null".equalsIgnoreCase(in.trim())) return "";
         Date d = parseHabboDate(in);
         if (d == null) return in;
+        return formatHabboDate(d);
+    }
+
+    private String formatHabboDate(Date date) {
         String pattern = "com".equals(normalizeHotelKey(currentHotelKey)) ? "MM/dd/yyyy HH:mm" : "dd/MM/yyyy HH:mm";
-        return new SimpleDateFormat(pattern, Locale.ROOT).format(d);
+        return new SimpleDateFormat(pattern, Locale.ROOT).format(date);
     }
 
     private String niceDateOnly(String in) {
@@ -14818,7 +14747,10 @@ public class MainActivity extends Activity {
     }
 
     private boolean isRecent(String in) {
-        Date value = parseHabboDate(in);
+        return isRecent(parseHabboDate(in));
+    }
+
+    private boolean isRecent(Date value) {
         if (value == null) return false;
         long age = System.currentTimeMillis() - value.getTime();
         return age >= 0L && age < 24L * 60L * 60L * 1000L;
@@ -19671,12 +19603,12 @@ public class MainActivity extends Activity {
     }
 
     private void bindProfileCardOpenAndHold(final View target, final String nick, final String hotelKey, final String fallbackFigure, final String uniqueId, final Runnable openAction) {
-        bindProfileCardOpenAndHold(target, nick, hotelKey, fallbackFigure, uniqueId, false, openAction);
+        bindProfileCardOpenAndHold(target, nick, hotelKey, fallbackFigure, uniqueId, false, null, openAction);
     }
 
     private void bindProfileCardOpenAndHold(final View target, final String nick, final String hotelKey,
                                             final String fallbackFigure, final String uniqueId,
-                                            boolean banned, final Runnable openAction) {
+                                            boolean banned, JSONObject cardRecord, final Runnable openAction) {
         if (target == null) return;
         target.setClickable(true);
         final Runnable[] holdTask = new Runnable[1];
@@ -19694,7 +19626,7 @@ public class MainActivity extends Activity {
                 if (holdTask[0] != null) uiHandler.removeCallbacks(holdTask[0]);
                 holdTask[0] = () -> {
                     fired[0] = true;
-                    showMiniProfilePreviewDialog(nick, hotelKey, fallbackFigure, uniqueId, banned);
+                    showMiniProfilePreviewDialog(nick, hotelKey, fallbackFigure, uniqueId, banned, cardRecord);
                 };
                 uiHandler.postDelayed(holdTask[0], 500L);
                 return true;
@@ -19724,6 +19656,7 @@ public class MainActivity extends Activity {
     private final class MiniProfileHeader extends FrameLayout {
         final LinearLayout overview = new LinearLayout(MainActivity.this);
         final LinearLayout names = new LinearLayout(MainActivity.this);
+        final LinearLayout badges = new LinearLayout(MainActivity.this);
         private boolean expanded, sliding;
 
         MiniProfileHeader() {
@@ -19748,6 +19681,7 @@ public class MainActivity extends Activity {
         void showNames(boolean show) {
             if (show == expanded || sliding) return;
             expanded = show;
+            if (show) badges.setVisibility(View.INVISIBLE);
             View entering = show ? names : overview;
             View leaving = show ? overview : names;
             leaving.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
@@ -19757,6 +19691,7 @@ public class MainActivity extends Activity {
                 leaving.setVisibility(View.INVISIBLE);
                 leaving.setTranslationX(0f);
                 entering.setTranslationX(0f);
+                if (!show) badges.setVisibility(View.VISIBLE);
                 sliding = false;
             };
             if (!animationsEnabled() || getWidth() == 0) {
@@ -19797,7 +19732,7 @@ public class MainActivity extends Activity {
     }
 
     private void showMiniProfilePreviewDialog(final String nick, final String hotelKey, final String fallbackFigure,
-                                              final String uniqueId, boolean bannedFromCard) {
+                                              final String uniqueId, boolean bannedFromCard, JSONObject cardRecord) {
         final Dialog dialog = new Dialog(this);
         LinearLayout rootDialog = new LinearLayout(this);
         rootDialog.setOrientation(LinearLayout.VERTICAL);
@@ -19831,13 +19766,17 @@ public class MainActivity extends Activity {
         favLp.rightMargin = dp(8);
         avatarWrap.addView(favoriteBtn, favLp);
 
-        View showNames = uiIconButton("back", t(R.string.previous_names), () -> header.showNames(true));
-        showNames.setRotation(180f);
+        View showNames = uiIconButton("member", t(R.string.previous_names), () -> header.showNames(true));
         showNames.setVisibility(View.GONE);
         FrameLayout.LayoutParams namesButton = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.LEFT);
         namesButton.topMargin = dp(8);
         namesButton.leftMargin = dp(8);
         avatarWrap.addView(showNames, namesButton);
+        List<JSONObject> knownNames = knownMiniProfileNames(uniqueId, hotelKey, cardRecord);
+        if (!knownNames.isEmpty()) {
+            populateMiniProfileNames(header, knownNames);
+            showNames.setVisibility(View.VISIBLE);
+        }
 
         TextView name = habboText(nick == null || nick.trim().isEmpty() ? t(R.string.profile) : nick.trim(), 24, true);
         name.setGravity(Gravity.CENTER);
@@ -19861,7 +19800,7 @@ public class MainActivity extends Activity {
         motto.setVisibility(View.GONE);
         header.overview.addView(motto, lp(-1, -2, 0, 0, 0, 10));
 
-        LinearLayout badges = new LinearLayout(this);
+        LinearLayout badges = header.badges;
         badges.setGravity(Gravity.CENTER);
         badges.setOrientation(LinearLayout.HORIZONTAL);
         rootDialog.addView(badges, lp(-1, -2, 0, 0, 0, 10));
@@ -19957,6 +19896,7 @@ public class MainActivity extends Activity {
                     }
                 } catch(Exception ignored) {}
             });
+            if (!knownNames.isEmpty()) return;
             List<JSONObject> names = fetchMiniProfilePreviousNames(data);
             if (!names.isEmpty()) runOnUiThread(() -> {
                 if (activityDestroyed || !dialog.isShowing()) return;
@@ -20062,35 +20002,109 @@ public class MainActivity extends Activity {
         out.memberSince = firstText(base, "memberSince", "creationTime", "createdAt", "registeredAt",
                 "created_at", "registerDate", "registrationDate");
         out.lastAccess = firstText(base, "lastAccessTime", "lastLoginTime", "lastOnline", "lastVisit");
-        if (hasNamedListDeep(base, "previousNames")) {
-            out.previousNames = extractPreviousNamesFromUser(base);
-        }
+        out.previousNames = miniProfileNamesFromAccount(base);
         return out;
+    }
+
+    private List<JSONObject> knownMiniProfileNames(String id, String hotel, JSONObject cardRecord) {
+        List<JSONObject> names = miniProfileNamesFromAccount(cardRecord);
+        if (!names.isEmpty() || id == null || id.trim().isEmpty()) return names;
+        names = miniProfileNamesFromRenderedProfile(activeRenderedProfile, id, hotel);
+        if (!names.isEmpty()) return names;
+        for (Iterator<ProfileResult> past = profileHistory.descendingIterator(); past.hasNext();) {
+            names = miniProfileNamesFromRenderedProfile(past.next(), id, hotel);
+            if (!names.isEmpty()) return names;
+        }
+        return names;
+    }
+
+    private List<JSONObject> miniProfileNamesFromRenderedProfile(ProfileResult profile, String id, String hotel) {
+        if (profile == null || !id.equalsIgnoreCase(profile.uniqueId) || !Objects.equals(hotel, profile.hotelKey)) {
+            return Collections.emptyList();
+        }
+        return miniProfileNameRows(new JSONArray(profile.previousNames));
     }
 
     private List<JSONObject> fetchMiniProfilePreviousNames(MiniProfilePreview preview) {
         ArrayList<JSONObject> records = preview.previousNames;
-        records.removeIf(record -> firstText(record, "name", "oldName", "username").isEmpty());
-        if (!records.isEmpty() || !debugHabbodexEnabled || preview.uniqueId.isEmpty()
-                || Thread.currentThread().isInterrupted()) return records;
+        if (!records.isEmpty()) return records;
+        String id = preview.uniqueId;
+        if (!id.isEmpty()) {
+            records = readMiniProfileArchiveNames(requestMiniProfileHistory(habbodexProfileUrl(id)), preview);
+        }
+        if (records.isEmpty() && !preview.nick.isEmpty()) {
+            String accountUrl = HabbodexProfilePage.userByNameUrl(
+                    preview.nick.toLowerCase(Locale.ROOT), habbodexHotelCode(preview.hotelKey));
+            records = readMiniProfileArchiveNames(requestMiniProfileHistory(accountUrl), preview);
+        }
+        if (records.isEmpty() && !id.isEmpty()) {
+            String listUrl = habbodexListUrl(id, "previous-names", 1, 100);
+            records = decodeMiniProfilePreviousNames(requestMiniProfileHistory(listUrl));
+        }
+        return records;
+    }
+
+    private Object requestMiniProfileHistory(String url) {
+        if (!debugHabbodexEnabled || Thread.currentThread().isInterrupted()
+                || SystemClock.elapsedRealtime() < habbodexRateLimitedUntilMs) return null;
         try {
-            String url = habbodexListUrl(preview.uniqueId, "previous-names", 1, 100);
-            Object response = fetchHabbodexViaWebViewOnce(url, HabbodexRequest.MINI_PROFILE);
-            records = decodeMiniProfilePreviousNames(response);
+            return fetchHabbodexViaWebViewOnce(url, HabbodexRequest.MINI_PROFILE_HISTORY);
         } catch (InterruptedException cancelled) {
             Thread.currentThread().interrupt();
         } catch (Exception error) {
             AppDiagnostics.failure("mini_profile_previous_names", error);
         }
-        return records;
+        return null;
     }
 
-    private ArrayList<JSONObject> decodeMiniProfilePreviousNames(Object response) throws JSONException {
-        JSONObject payload = response instanceof JSONArray ? new JSONObject().put("result", response)
-                : response instanceof JSONObject ? unwrap((JSONObject) response) : null;
-        if (payload == null || HabbodexProfilePage.hasProviderError(payload)) return new ArrayList<>();
-        ArrayList<JSONObject> names = extractDirectHistoryItems(payload, "previousNames");
-        names.removeIf(record -> firstText(record, "name", "oldName", "username").isEmpty());
+    private ArrayList<JSONObject> readMiniProfileArchiveNames(Object response, MiniProfilePreview preview) {
+        if (!(response instanceof JSONObject) || HabbodexProfilePage.hasProviderError((JSONObject) response)) {
+            return new ArrayList<>();
+        }
+        JSONObject account = validProfileObject((JSONObject) response);
+        if (!MiniProfileLookup.matchesArchiveAccount(account, preview.uniqueId, preview.nick)
+                || HabbodexProfilePage.hasProviderError(account)) return new ArrayList<>();
+        String accountHotel = firstText(account, "hotel");
+        if (!accountHotel.isEmpty() && !normalizeHotelKey(accountHotel).equals(preview.hotelKey)) return new ArrayList<>();
+        ArrayList<JSONObject> names = miniProfileNamesFromAccount(account);
+        return names.isEmpty() ? miniProfileNamesFromAccount((JSONObject) response) : names;
+    }
+
+    private ArrayList<JSONObject> miniProfileNamesFromAccount(JSONObject account) {
+        return miniProfileNameRows(findNamedListDeep(account, "previousNames", 0));
+    }
+
+    private ArrayList<JSONObject> decodeMiniProfilePreviousNames(Object response) {
+        return miniProfileNameRows(miniProfileHistoryArray(response, 0));
+    }
+
+    private JSONArray miniProfileHistoryArray(Object response, int depth) {
+        if (response instanceof JSONArray) return (JSONArray) response;
+        if (!(response instanceof JSONObject) || depth >= 5) return null;
+        JSONObject payload = (JSONObject) response;
+        if (HabbodexProfilePage.hasProviderError(payload)) return null;
+        JSONArray named = findNamedListAtLevel(payload, "previousNames");
+        if (named != null) return named;
+        for (String key : new String[]{"result", "results", "data", "items", "history", "list", "payload"}) {
+            JSONArray items = miniProfileHistoryArray(payload.opt(key), depth + 1);
+            if (items != null) return items;
+        }
+        return null;
+    }
+
+    private ArrayList<JSONObject> miniProfileNameRows(JSONArray items) {
+        ArrayList<JSONObject> names = new ArrayList<>();
+        if (items == null) return names;
+        for (int i = 0; i < items.length(); i++) {
+            Object value = items.opt(i);
+            JSONObject row;
+            if (value instanceof JSONObject) {
+                row = normalizeHistoricalItem(copyJsonObject((JSONObject) value), "previousNames");
+            } else if (value instanceof String) {
+                row = historicalScalarItem(value, "previousNames");
+            } else continue;
+            if (row != null && row.opt("name") instanceof String && !firstText(row, "name").isEmpty()) names.add(row);
+        }
         return names;
     }
 

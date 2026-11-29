@@ -1,6 +1,8 @@
 package com.toxic.search;
 
 import java.io.IOException;
+import java.lang.reflect.Constructor;
+import java.lang.reflect.Field;
 import java.lang.reflect.Method;
 import java.net.SocketTimeoutException;
 import java.util.List;
@@ -105,5 +107,44 @@ public class MiniProfileLookupTest {
         assertEquals(2, ((List<?>) decode.invoke(activity, records)).size());
         assertTrue(((List<?>) decode.invoke(activity, new JSONObject().put("error", "unavailable"))).isEmpty());
         assertTrue(((List<?>) decode.invoke(activity, new JSONArray())).isEmpty());
+    }
+
+    @Test public void miniProfileReadsNamesInsideTheResultEnvelope() throws Exception {
+        MainActivity activity = new MainActivity();
+        Method decode = MainActivity.class.getDeclaredMethod("decodeMiniProfilePreviousNames", Object.class);
+        decode.setAccessible(true);
+        JSONArray records = new JSONArray()
+                .put(new JSONObject().put("previous_name", "OldNick").put("changed_at", "2023-01-21"))
+                .put(true).put(123).put(new JSONObject().put("name", 123));
+        JSONObject response = new JSONObject().put("result", new JSONObject().put("items", records));
+        List<?> names = (List<?>) decode.invoke(activity, response);
+        assertEquals(1, names.size());
+        JSONObject name = (JSONObject) names.get(0);
+        assertEquals("OldNick", name.getString("name"));
+        assertEquals("2023-01-21", name.getString("changedAt"));
+        assertTrue(((List<?>) decode.invoke(activity, response.put("error", "unavailable"))).isEmpty());
+    }
+
+    @Test public void miniProfileReadsArchiveNamesForTheMatchingPrivateAccount() throws Exception {
+        MainActivity activity = new MainActivity();
+        Class<?> type = Class.forName("com.toxic.search.MainActivity$MiniProfilePreview");
+        Constructor<?> constructor = type.getDeclaredConstructor();
+        constructor.setAccessible(true);
+        Object preview = constructor.newInstance();
+        Field id = type.getDeclaredField("uniqueId");
+        id.setAccessible(true);
+        id.set(preview, "hhbr-test");
+        Method read = MainActivity.class.getDeclaredMethod("readMiniProfileArchiveNames", Object.class, type);
+        read.setAccessible(true);
+        JSONObject account = new JSONObject().put("id", "hhbr-test").put("name", "RenamedNick")
+                .put("hotel", "br").put("profileVisible", false)
+                .put("previousNames", new JSONArray().put("hime").put("Hime"));
+        assertEquals(2, ((List<?>) read.invoke(activity, account, preview)).size());
+        JSONObject wrapped = new JSONObject().put("result", new JSONObject().put("profile", account));
+        assertEquals(2, ((List<?>) read.invoke(activity, wrapped, preview)).size());
+        assertTrue(((List<?>) read.invoke(activity, account.put("hotel", "es"), preview)).isEmpty());
+        assertTrue(((List<?>) read.invoke(activity, account.put("hotel", "br").put("id", "hhbr-other"), preview)).isEmpty());
+        assertTrue(((List<?>) read.invoke(activity, account.put("id", "hhbr-test").put("previousNames", new JSONArray()),
+                preview)).isEmpty());
     }
 }

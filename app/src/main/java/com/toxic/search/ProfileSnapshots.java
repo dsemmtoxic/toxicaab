@@ -13,9 +13,19 @@ final class ProfileSnapshots {
         return copy(src, false);
     }
 
+    static ProfileResult friendPage(ProfileResult src, boolean removed) {
+        ProfileResult page = new ProfileResult();
+        ProfileStateMerger.updateFriendsPage(page, src, removed);
+        if (removed) page.oldFriends = list(src.oldFriends);
+        else page.friends = list(src.friends);
+        return page;
+    }
+
     private static ProfileResult copy(ProfileResult src, boolean includeBadgeLookup) {
         ProfileResult c = new ProfileResult();
         if (src == null) return c;
+        c.friendsPageVersion = src.friendsPageVersion;
+        c.removedFriendsPageVersion = src.removedFriendsPageVersion;
         c.officialOnly = src.officialOnly;
         c.friendsLoadFailed = src.friendsLoadFailed;
         c.removedFriendsLoadFailed = src.removedFriendsLoadFailed;

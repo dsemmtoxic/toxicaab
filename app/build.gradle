@@ -19,8 +19,8 @@ android {
         applicationId 'com.toxic.search'
         minSdk 24
         targetSdk 36
-        versionCode 125
-        versionName '1.6.32'
+        versionCode 127
+        versionName '1.6.34'
         buildConfigField 'String', 'HABBODEX_PROXY_KEY', "\"${escapedHabbodexProxyKey}\""
     }
 

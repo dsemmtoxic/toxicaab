@@ -5,6 +5,10 @@ final class ProfileStateMerger {
         if (target == incoming) return true;
         if (incoming.snapshotVersion < target.snapshotVersion) return false;
         target.snapshotVersion = incoming.snapshotVersion;
+        if (target.officialOnly != incoming.officialOnly) {
+            target.friendsPageVersion = 0L;
+            target.removedFriendsPageVersion = 0L;
+        }
         target.officialOnly = incoming.officialOnly;
         target.recordSignatures.clear();
         target.recordSignatures.putAll(incoming.recordSignatures);
@@ -12,7 +16,7 @@ final class ProfileStateMerger {
         int mottoIndex = target.previousMottosSlideIndex;
         boolean removed = target.friendsTabShowingRemoved, touched = target.friendsTabSelectionTouched;
         boolean hideAchievements = target.hideAchievementBadges;
-        target.friendsLoadFailed = incoming.friendsLoadFailed; target.removedFriendsLoadFailed = incoming.removedFriendsLoadFailed; target.badgesLoadFailed = incoming.badgesLoadFailed;
+        target.badgesLoadFailed = incoming.badgesLoadFailed;
         target.searchToken = incoming.searchToken;
         target.searchedNick = incoming.searchedNick;
         target.uniqueId = incoming.uniqueId;
@@ -37,8 +41,8 @@ final class ProfileStateMerger {
         target.previousMottos = incoming.previousMottos;
         target.previousStyles = incoming.previousStyles;
         target.photos = incoming.photos;
-        target.friends = incoming.friends;
-        target.oldFriends = incoming.oldFriends;
+        updateFriendsPage(target, incoming, false);
+        updateFriendsPage(target, incoming, true);
         target.rooms = incoming.rooms;
         target.roomsTotal = incoming.roomsTotal;
         target.oldRooms = incoming.oldRooms;
@@ -56,10 +60,6 @@ final class ProfileStateMerger {
         target.stylesRemoteNextPage = incoming.stylesRemoteNextPage;
         target.photosAutoLoadRetryAfterMs = incoming.photosAutoLoadRetryAfterMs;
         target.stylesAutoLoadRetryAfterMs = incoming.stylesAutoLoadRetryAfterMs;
-        target.removedFriendsNextPage = incoming.removedFriendsNextPage;
-        target.removedFriendsTotal = incoming.removedFriendsTotal;
-        target.friendsNextPage = incoming.friendsNextPage;
-        target.friendsTotal = incoming.friendsTotal;
         target.friendsTabPage = incoming.friendsTabPage;
         target.previousMottosSlideIndex = incoming.previousMottosSlideIndex;
         target.badgesNextPage = incoming.badgesNextPage;
@@ -69,12 +69,6 @@ final class ProfileStateMerger {
         target.stylesHasMore = incoming.stylesHasMore;
         target.photosLoading = incoming.photosLoading;
         target.stylesLoading = incoming.stylesLoading;
-        target.removedFriendsHasMore = incoming.removedFriendsHasMore;
-        target.removedFriendsLoading = incoming.removedFriendsLoading;
-        target.removedFriendsDataAvailable = incoming.removedFriendsDataAvailable;
-        target.friendsHasMore = incoming.friendsHasMore;
-        target.friendsLoading = incoming.friendsLoading;
-        target.friendsPagedMode = incoming.friendsPagedMode;
         target.friendsTabShowingRemoved = incoming.friendsTabShowingRemoved;
         target.friendsTabSelectionTouched = incoming.friendsTabSelectionTouched;
         target.badgesHasMore = incoming.badgesHasMore;
@@ -87,7 +81,6 @@ final class ProfileStateMerger {
         target.photosFromOfficial = incoming.photosFromOfficial;
         target.stylesFromComplement = incoming.stylesFromComplement;
         target.stylesRemotePaged = incoming.stylesRemotePaged;
-        target.friendsDatesReady = incoming.friendsDatesReady;
         target.photosRemoteNextPage = incoming.photosRemoteNextPage;
         target.photosRemotePaged = incoming.photosRemotePaged;
         target.mottosNextPage = incoming.mottosNextPage;
@@ -100,6 +93,33 @@ final class ProfileStateMerger {
         if (touched) target.friendsTabShowingRemoved = removed;
         target.friendsTabSelectionTouched = touched;
         target.hideAchievementBadges = hideAchievements;
+        return true;
+    }
+
+    static boolean updateFriendsPage(ProfileResult target, ProfileResult incoming, boolean removed) {
+        // A full profile update may have been queued before a page finished loading.
+        if (removed) {
+            if (incoming.removedFriendsPageVersion < target.removedFriendsPageVersion) return false;
+            target.removedFriendsPageVersion = incoming.removedFriendsPageVersion;
+            target.oldFriends = incoming.oldFriends;
+            target.removedFriendsNextPage = incoming.removedFriendsNextPage;
+            target.removedFriendsTotal = incoming.removedFriendsTotal;
+            target.removedFriendsHasMore = incoming.removedFriendsHasMore;
+            target.removedFriendsLoading = incoming.removedFriendsLoading;
+            target.removedFriendsLoadFailed = incoming.removedFriendsLoadFailed;
+            target.removedFriendsDataAvailable = incoming.removedFriendsDataAvailable;
+        } else {
+            if (incoming.friendsPageVersion < target.friendsPageVersion) return false;
+            target.friendsPageVersion = incoming.friendsPageVersion;
+            target.friends = incoming.friends;
+            target.friendsNextPage = incoming.friendsNextPage;
+            target.friendsTotal = incoming.friendsTotal;
+            target.friendsHasMore = incoming.friendsHasMore;
+            target.friendsLoading = incoming.friendsLoading;
+            target.friendsLoadFailed = incoming.friendsLoadFailed;
+            target.friendsPagedMode = incoming.friendsPagedMode;
+            target.friendsDatesReady = incoming.friendsDatesReady;
+        }
         return true;
     }
 }

@@ -12,12 +12,15 @@ final class MiniProfileLookup {
         }
 
         JSONObject archived = archivedByName.apply(nick);
-        if (archived == null) return null;
+        return matchesArchiveAccount(archived, id, nick) ? archived : null;
+    }
+
+    static boolean matchesArchiveAccount(JSONObject archived, String id, String nick) {
+        if (archived == null) return false;
         String archivedId = PresenceRepository.identity(archived, "uniqueId", "habboUniqueId", "id", "habboId");
-        if (archivedId.isEmpty()) return null;
-        boolean matches = id.isEmpty()
-                ? nick.equalsIgnoreCase(PresenceRepository.identity(archived, "name", "username", "habboName"))
+        if (archivedId.isEmpty()) return false;
+        return id.isEmpty()
+                ? !nick.isEmpty() && nick.equalsIgnoreCase(PresenceRepository.identity(archived, "name", "username", "habboName"))
                 : id.equalsIgnoreCase(archivedId);
-        return matches ? archived : null;
     }
 }

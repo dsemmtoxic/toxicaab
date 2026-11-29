@@ -86,6 +86,33 @@ public final class PresenceAndProfilesTest {
         assertEquals("Latest", displayed.name);
     }
 
+    @Test public void friendPageUpdatesLeaveOtherSectionsAndNewerPagesInPlace() throws Exception {
+        ProfileResult source = new ProfileResult();
+        source.name = "Updated nick";
+        source.friends.add(new JSONObject().put("name", "First"));
+        source.oldFriends.add(new JSONObject().put("name", "Removed"));
+        ProfileResult earlier = ProfileSnapshots.forDisplay(source);
+        ProfileResult displayed = new ProfileResult();
+        displayed.friendsTabPage = 5;
+        displayed.photos.add(new JSONObject().put("id", "photo"));
+
+        source.friendsPageVersion++;
+        source.friends.add(new JSONObject().put("name", "Next"));
+        source.friendsNextPage = 3;
+        ProfileResult page = ProfileSnapshots.friendPage(source, false);
+        source.friends.get(1).put("name", "Changed after copy");
+        assertTrue(ProfileStateMerger.updateFriendsPage(displayed, page, false));
+        assertEquals(1, displayed.photos.size());
+        assertEquals(5, displayed.friendsTabPage);
+
+        assertTrue(ProfileStateMerger.update(displayed, earlier));
+        assertEquals("Updated nick", displayed.name);
+        assertEquals(3, displayed.friendsNextPage);
+        assertEquals("Next", displayed.friends.get(1).getString("name"));
+        assertEquals("Removed", displayed.oldFriends.get(0).getString("name"));
+        assertFalse(ProfileStateMerger.updateFriendsPage(displayed, earlier, false));
+    }
+
     @Test public void serverRetryDelaysAreBounded() {
         assertEquals(90_000L, JsonHttpClient.retryAfterMillis("90", 0));
         assertEquals(300_000L, JsonHttpClient.retryAfterMillis("999999", 0));
