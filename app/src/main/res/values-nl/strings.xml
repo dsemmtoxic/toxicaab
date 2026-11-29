@@ -37,6 +37,7 @@
     <string name="online">Online</string>
     <string name="offline">Offline</string>
     <string name="last_login">Laatste login</string>
+    <string name="last_access">Laatste toegang</string>
     <string name="creation">Aangemaakt</string>
     <string name="friends">Vrienden</string>
     <string name="removed">Verwijderd</string>
@@ -92,7 +93,7 @@
     <string name="profile_tutorial_looks_title">Bekijk de look</string>
     <string name="profile_tutorial_looks_body">Houd de avatar ingedrukt om de kleding te zien.</string>
     <string name="profile_tutorial_favorite_title">Profiel favoriet maken</string>
-    <string name="profile_tutorial_favorite_body">Tik op de ster om het profiel te bewaren.</string>
+    <string name="profile_tutorial_favorite_body">Tik op het hartje om het profiel te bewaren.</string>
     <string name="profile_tutorial_friend_title">Vriendenprofielen</string>
     <string name="profile_tutorial_friend_body">Tik om een profiel te openen. Houd ingedrukt voor het miniprofiel.</string>
     <string name="visual_item_tutorial_title">Kledinginformatie</string>
@@ -238,7 +239,6 @@
     <string name="room_limit">Limiet</string>
     <string name="retry_section">Opnieuw proberen</string>
     <string name="appearance">Uiterlijk</string>
-    <string name="appearance_preview">Toxic in jouw stijl</string>
     <string name="appearance_theme">Thema</string>
     <string name="theme_light">Licht</string>
     <string name="theme_dark">Donker</string>
@@ -248,6 +248,7 @@
     <string name="shape_soft">Zacht</string>
     <string name="shape_round">Rond</string>
     <string name="compact_layout">Compacte weergave</string>
+    <string name="app_animations">App-animaties</string>
     <string name="settings_notifications">Meldingen</string>
     <string name="settings_app">App</string>
     <string name="replay_tutorial">Tutorial bekijken</string>
@@ -302,4 +303,44 @@
     <string name="value_no">Nee</string>
     <string name="photo_show_likes">Likes tonen</string>
     <string name="photo_hide_likes">Likes verbergen</string>
+
+    <string name="profile_friend_search_hint">Naam van vriend</string>
+    <string name="profile_friends_online_only">Alleen online</string>
+    <string name="profile_badge_search_hint">Naam van de badge</string>
+    <string name="profile_deleted_photos">Verwijderde foto’s</string>
+    <string name="profile_deleted_photos_empty">Geen verwijderde foto’s gevonden.</string>
+    <string name="profile_room_deleted">Verwijderde kamer</string>
+    <string name="profile_collection_failed">Deze sectie kon niet worden geladen.</string>
+    <string name="profile_previous_page">Vorige pagina</string>
+    <string name="profile_next_page">Volgende pagina</string>
+    <string name="profile_badge_rarity_any">Alle zeldzaamheden</string>
+    <string name="profile_badge_rarity_unique">Uniek</string>
+    <string name="profile_badge_rarity_legendary">Legendarisch</string>
+    <string name="profile_badge_rarity_mythic">Mythisch</string>
+    <string name="profile_badge_rarity_epic">Episch</string>
+    <string name="profile_badge_rarity_rare">Zeldzaam</string>
+    <string name="profile_badge_rarity_uncommon">Ongebruikelijk</string>
+    <string name="profile_badge_rarity_common">Gewoon</string>
+    <string name="profile_badge_sort_latest">Meest recent</string>
+    <string name="profile_badge_sort_rarest">Zeldzaamste eerst</string>
+    <string name="profile_badge_sort_common">Meest voorkomende eerst</string>
+    <string name="profile_removed_photos">Verwijderd</string>
+    <string name="profile_badge_filter_rarity">Zeldzaamheid</string>
+    <string name="profile_badge_filter_sort">Sorteervolgorde</string>
+    <string name="profile_friend_search_minimum">Voer minstens %1$d tekens in om te zoeken.</string>
+    <string name="hotel_photo_feed_title">Hotelfoto\'s</string>
+    <string name="badge_found_at">Ontdekt op</string>
+    <string name="badge_total_owners">Totaal aantal eigenaars</string>
+    <string name="badge_tracked_owners">Gevolgde eigenaars</string>
+    <string name="badge_owner_coverage">%1$s (%2$s gevolgd)</string>
+    <string name="settings_acknowledgments">Dankbetuigingen</string>
+    <string name="app_starting">Toxic wordt geopend</string>
+    <string name="profile_tutorial_photo_title">Open een foto</string>
+    <string name="profile_tutorial_photo_body">Tik op een foto in het profiel om deze groter te bekijken en de details te zien.</string>
+    <string name="profile_tutorial_badge_title">Badgedetails</string>
+    <string name="profile_tutorial_badge_body">Tik op een badge om de naam, beschrijving en andere beschikbare gegevens te bekijken.</string>
+    <string name="additional_data_problem">De app heeft momenteel moeite om aanvullende gegevens te tonen.</string>
+    <string name="reconnect_additional_data">Aanvullende gegevens opnieuw verbinden</string>
+    <string name="reconnecting_additional_data">Opnieuw verbinden met aanvullende gegevens</string>
+    <string name="reconnect_wait">Probeer het zo opnieuw.</string>
 </resources>

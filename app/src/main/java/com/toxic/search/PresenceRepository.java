@@ -23,27 +23,45 @@ final class PresenceRepository {
     static final class Result {
         final State state;
         final JSONObject profile;
-        Result(State state, JSONObject profile) { this.state = state; this.profile = profile; }
+        final boolean notFound;
+
+        Result(State state, JSONObject profile, boolean notFound) {
+            this.state = state;
+            this.profile = profile;
+            this.notFound = notFound;
+        }
     }
 
     Result fetch(String hotel, String uniqueId, String nick) {
         try {
             String reference = uniqueId == null ? "" : uniqueId.trim();
+            String name = nick == null ? "" : nick.trim();
+            if (reference.isEmpty() && name.isEmpty()) return new Result(State.UNKNOWN, null, false);
             String path = reference.isEmpty()
-                    ? "?name=" + URLEncoder.encode(nick == null ? "" : nick.trim(), "UTF-8")
+                    ? "?name=" + URLEncoder.encode(name, "UTF-8")
                     : "/" + URLEncoder.encode(reference, "UTF-8");
             JSONObject root = new JSONObject(transport.get(
                     "https://" + domain(hotel) + "/api/public/users" + path));
+            if ("not-found".equalsIgnoreCase(root.optString("error"))) {
+                return new Result(State.UNKNOWN, null, true);
+            }
+            if (!root.isNull("error") || !root.optBoolean("ok", true)) {
+                return new Result(State.UNKNOWN, null, false);
+            }
             JSONObject profile = root.optJSONObject("user");
             if (profile == null) profile = root;
-            String actualId = profile.optString("uniqueId", "");
+            String actualId = identity(profile, "uniqueId");
             if (actualId.isEmpty() || (!reference.isEmpty() && !reference.equalsIgnoreCase(actualId))) {
-                return new Result(State.UNKNOWN, null);
+                return new Result(State.UNKNOWN, null, true);
             }
-            return new Result(readState(profile), profile);
+            return new Result(readState(profile), profile, false);
+        } catch (JsonHttpClient.HttpFailure error) {
+            boolean notFound = error.status == 404 || error.status == 410;
+            if (!notFound) AppDiagnostics.failure("presence", error);
+            return new Result(State.UNKNOWN, null, notFound);
         } catch (Exception error) {
             AppDiagnostics.failure("presence", error);
-            return new Result(State.UNKNOWN, null);
+            return new Result(State.UNKNOWN, null, false);
         }
     }
 
@@ -106,7 +124,7 @@ final class PresenceRepository {
         FriendState(String id, State state) { this.id = id; this.state = state; }
     }
 
-    private static String identity(JSONObject object, String... keys) {
+    static String identity(JSONObject object, String... keys) {
         for (String key : keys) {
             String value = normalized(object.optString(key, ""));
             if (!value.isEmpty()) return value;

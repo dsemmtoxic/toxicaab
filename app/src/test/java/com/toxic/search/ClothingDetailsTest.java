@@ -2,6 +2,10 @@ package com.toxic.search;
 
 import org.json.*;
 import org.junit.Test;
+
+import java.lang.reflect.Method;
+import java.util.List;
+import java.util.Map;
 import static org.junit.Assert.*;
 
 public class ClothingDetailsTest {
@@ -52,5 +56,44 @@ public class ClothingDetailsTest {
         JSONArray prices=ClothingDetails.prices(data(),"br");
         assertEquals(35,prices.getJSONObject(0).getInt("credits"));
         assertEquals(35,prices.getJSONObject(0).getInt("diamonds"));
+    }
+
+    @Test public void outfitResponseSuppliesNamesImagesAndPricesBeforeItemLookups() throws Exception {
+        MainActivity app = new MainActivity();
+        Method prepare = MainActivity.class.getDeclaredMethod("prepareFigureClothing", JSONObject.class, Map.class);
+        prepare.setAccessible(true);
+        JSONObject watch = new JSONObject().put("code", "clothing_r26_goldwatch")
+                .put("lineCode", "mafia").put("tradeable", true)
+                .put("localeNames", new JSONObject().put("br", "Relógio Ouro 24k"))
+                .put("prices", new JSONArray().put(new JSONObject().put("credits", 35).put("diamonds", 35)));
+        JSONObject result = new JSONObject().put("mc", watch).put("hr", data());
+        Map<String, String> parts = new java.util.HashMap<>();
+        parts.put("mc", "mc-6452");
+        parts.put("hr", "hr-3860");
+
+        List<?> clothes = (List<?>) prepare.invoke(app, result, parts);
+        assertEquals(2, clothes.size());
+        JSONObject item = (JSONObject) clothes.get(1);
+        assertEquals("mc-6452", item.getString("_figureCode"));
+        JSONObject primary = ClothingDetails.primary(item);
+        assertSame(item, primary);
+        assertEquals("Relógio Ouro 24k", ClothingDetails.name(primary, "br"));
+        assertTrue(primary.getBoolean("tradeable"));
+        assertEquals(35, ClothingDetails.prices(primary, "br").getJSONObject(0).getInt("diamonds"));
+        assertTrue(ClothingDetails.image(item, true).endsWith("/clothing_r26_goldwatch_icon.png"));
+    }
+
+    @Test public void outfitCacheKeysUsePartTypesInsteadOfColorsAndOrder() throws Exception {
+        MainActivity app = new MainActivity();
+        Method parts = MainActivity.class.getDeclaredMethod("figureCodesBySlot", String.class);
+        Method cacheKey = MainActivity.class.getDeclaredMethod("clothingFigureCacheKey", Map.class, String.class);
+        parts.setAccessible(true);
+        cacheKey.setAccessible(true);
+        Object purple = parts.invoke(app, "hr-3860-40-40.mc-6452-1408");
+        Object blue = parts.invoke(app, "mc-6452-110.hr-3860-92");
+        Object other = parts.invoke(app, "hr-3860-40-40.mc-6453-1408");
+        assertEquals(cacheKey.invoke(app, purple, "br"), cacheKey.invoke(app, blue, "br"));
+        assertNotEquals(cacheKey.invoke(app, purple, "br"), cacheKey.invoke(app, other, "br"));
+        assertNotEquals(cacheKey.invoke(app, purple, "br"), cacheKey.invoke(app, purple, "com"));
     }
 }

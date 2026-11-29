@@ -1,0 +1,21 @@
+<?xml version="1.0" encoding="utf-8"?>
+<layer-list xmlns:android="http://schemas.android.com/apk/res/android">
+    <item android:drawable="@color/toxic_bg" />
+    <item
+        android:width="216dp"
+        android:height="71dp"
+        android:bottom="27dp"
+        android:gravity="center">
+        <bitmap android:gravity="fill" android:src="@drawable/toxic_top_logo" />
+    </item>
+    <item
+        android:width="188dp"
+        android:height="7dp"
+        android:top="98dp"
+        android:gravity="center">
+        <shape>
+            <solid android:color="#35AF9CCC" />
+            <corners android:radius="4dp" />
+        </shape>
+    </item>
+</layer-list>

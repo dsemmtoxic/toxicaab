@@ -1,6 +1,8 @@
 package com.toxic.search;
 
 import android.app.*;
+import android.animation.ObjectAnimator;
+import android.animation.PropertyValuesHolder;
 import android.animation.ValueAnimator;
 import android.os.*;
 import android.graphics.*;
@@ -18,6 +20,7 @@ import android.widget.*;
 import android.webkit.*;
 import org.json.*;
 import com.bumptech.glide.Glide;
+import com.bumptech.glide.Priority;
 import com.bumptech.glide.load.engine.DiskCacheStrategy;
 import com.android.billingclient.api.AcknowledgePurchaseParams;
 import com.android.billingclient.api.BillingClient;
@@ -39,6 +42,7 @@ import com.bumptech.glide.request.RequestListener;
 import com.bumptech.glide.request.target.Target;
 import com.bumptech.glide.load.DataSource;
 import com.bumptech.glide.load.engine.GlideException;
+import com.bumptech.glide.load.resource.drawable.DrawableTransitionOptions;
 import androidx.core.view.ViewCompat;
 import androidx.core.view.WindowCompat;
 import androidx.core.view.WindowInsetsCompat;
@@ -53,13 +57,16 @@ import java.util.concurrent.atomic.AtomicInteger;
 
 public class MainActivity extends Activity {
     private static final String PROFILE_API = "https://atoxic.com.br/api.php";
-    private static final String HABBODEX_BASE = "https://habbodex.com/api/v1/habboinfo";
+    private static final String HABBODEX_BASE = HabbodexProfilePage.BASE_URL;
     private static final String HABBODEX_ROOMINFO_API = "https://habbodex.com/api/v1/roominfo";
     private static final String HABBODEX_FURNIDEX_API = "https://habbodex.com/api/v1/furnidex/furni/from-figure-string";
     private final ConcurrentHashMap<String, JSONObject> clothingDetailsCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> clothingDetailsFetched = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, Long> clothingDetailsFailed = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, FutureTask<JSONObject>> clothingDetailsRequests = new ConcurrentHashMap<>();
+    private final android.util.LruCache<String, CachedJsonResponse> clothingOutfitCache = new android.util.LruCache<>(96);
+    private final android.util.LruCache<String, CachedJsonResponse> clothingPartCache = new android.util.LruCache<>(256);
+    private static final long CLOTHING_CACHE_TTL_MS = 15L * 60L * 1000L;
     private static final String APP_VERSION = BuildConfig.VERSION_NAME;
     private static final long PROFILE_MIN_LOADING_MS = 0L;
     // Cópias exatas dos ícones atualmente usados pelo iframe do HabboNews.
@@ -179,9 +186,31 @@ public class MainActivity extends Activity {
             "/GmRPiA2L2vji2TZm73IKPdOLlKtey7SGxFxSkdItzEpTP1Q/SImRCinUX+47pc1w4Z0QjqFEYXyCSnX/BYpb8RfBGwQ9WO9i1BpR/0xwhexctfrIpMI2uD2" +
             "ZtPTd6J+mWkRo5zWq6gXGUjIBoa2NhfSOjppHajBwHQG5ee2vnr7WMoixez/b3/7/4RHUQmqMgEA";
     private static final long JSON_RESPONSE_CACHE_TTL_MS = 5L * 60L * 1000L;
-    private static final long HABBODEX_UNAVAILABLE_COOLDOWN_MS = 5L * 60L * 1000L;
-    private static volatile long habbodexUnavailableUntilElapsedMs = 0L;
+    private volatile long habbodexRateLimitedUntilMs;
+    private volatile boolean habbodexAvailable;
+    private volatile boolean habbodexAvailabilityKnown;
+    private volatile boolean debugHabbodexEnabled = true;
+    private volatile int habbodexAccessGeneration;
+    private Future<?> habbodexAvailabilityProbe;
+    private int habbodexProbeRun;
+    private long habbodexAvailabilityRevision;
+    private volatile int habbodexProbeFailures;
+    private long nextHabbodexProbeAtMs;
+    private final Runnable habbodexRetry = this::checkHabbodexAvailability;
+    private final ExecutorService habbodexProbeExecutor = Executors.newSingleThreadExecutor();
+    private FrameLayout reconnectButton;
+    private ImageView reconnectIcon;
+    private ObjectAnimator reconnectAnimator;
+    private View homeHeader;
+    private PopupWindow reconnectNotice;
+    private static final String STATE_RECONNECT_NOTICE_SHOWN = "reconnect_notice_shown";
+    private static final String STATE_HABBODEX_KNOWN = "habbodex_known";
+    private static final String STATE_HABBODEX_AVAILABLE = "habbodex_available";
+    private boolean reconnectNoticeShown;
+    private final Runnable hideReconnectNotice = this::dismissReconnectNotice;
     private static final long SUGGESTION_DEBOUNCE_MS = 500L;
+    private static final long SUGGESTION_REQUEST_TIMEOUT_MS = 8_000L;
+    private static final int SUGGESTION_LIMIT = 8;
     private static final long SUGGESTION_CACHE_TTL_MS = 5L * 60L * 1000L;
     private static final long EMPTY_SUGGESTION_CACHE_TTL_MS = 30L * 1000L;
     private static final int SUGGESTION_CACHE_MAX_ENTRIES = 64;
@@ -190,25 +219,25 @@ public class MainActivity extends Activity {
     private final ProfileTaskScope profileRequestsExecutor = new ProfileTaskScope(4);
     private final ExecutorService favoritesExecutor = Executors.newSingleThreadExecutor();
     private final FriendPresenceController friendPresence = new FriendPresenceController();
+    private final PresenceRepository publicUsersRepository = new PresenceRepository();
     private final BackNavigationController backNavigation = new BackNavigationController();
     private final ConcurrentHashMap<String, CachedJsonResponse> jsonResponseCache = new ConcurrentHashMap<>();
     private final ConcurrentHashMap<String, CachedSuggestionResult> suggestionResultCache = new ConcurrentHashMap<>();
     private static volatile JSONObject habbonewsRarityItemsMemory;
 
-    // Transporte HabboDex via WebView: mantém uma sessão web real no próprio aparelho.
-    // O WebView fica oculto (1x1 px) e só é exibido se houver uma verificação interativa.
+    // A mesma sessão web atende a sondagem e as coleções do perfil.
     private WebView habbodexWebView;
     private FrameLayout habbodexWebHiddenHost;
-    private Dialog habbodexVerificationDialog;
     private final Object habbodexWebSessionLock = new Object();
     private volatile SettableFuture<Boolean> habbodexWebSessionFuture = new SettableFuture<>();
-    private volatile boolean habbodexWebChallengeDetected = false;
-    private volatile String habbodexWebLastChallengeUrl = "";
+    private boolean habbodexWebNavigationFailed;
     private final ConcurrentHashMap<String, SettableFuture<String>> habbodexWebRequests = new ConcurrentHashMap<>();
     private final String habbodexWebBridgeToken = UUID.randomUUID().toString();
     private final AtomicInteger habbodexWebRequestSeq = new AtomicInteger(0);
     private static final long HABBODEX_WEB_BOOT_TIMEOUT_MS = 12_000L;
-    private static final long HABBODEX_WEB_INTERACTIVE_TIMEOUT_MS = 45_000L;
+    private static final long HABBODEX_PROBE_TIMEOUT_MS = 3_500L;
+    private static final long HABBODEX_FEED_TIMEOUT_MS = 4_000L;
+    private static final long HABBODEX_MINI_PROFILE_TIMEOUT_MS = 4_500L;
     private static final long HABBODEX_WEB_REQUEST_TIMEOUT_MS = 18_000L;
 
     private FrameLayout screen;
@@ -223,20 +252,21 @@ public class MainActivity extends Activity {
     private String accentKey = "violet";
     private String shapeKey = "square";
     private boolean compactUi = false;
+    private final ContentReveal motion = new ContentReveal();
+    private final WeakHashMap<ImageView, Boolean> presenceIndicators = new WeakHashMap<>();
+    private final WeakHashMap<ProgressBar, Integer> loadingIndicators = new WeakHashMap<>();
     private int settingsScrollY = 0;
     private boolean tutorialScheduled = false;
     private int tutorialGeneration = 0;
     private TextView statusText;
     private ProgressBar progress;
-    private FrameLayout loadingSkeletonProgressBar;
     // Barra principal usada para decidir quando o progresso flutuante precisa aparecer.
-    private View profilePrimaryProgressAnchor;
-    private boolean primaryProgressWasVisible = true;
     private Dialog exitConfirmationDialog;
     private final ArrayList<CircularPullProgressView> floatingProfileProgressViews = new ArrayList<>();
     private LinearLayout suggestionsBox;
     private ScrollView suggestionsScroll;
     private volatile int suggestionRequestId = 0;
+    private Future<?> suggestionFetchTask;
     private Runnable suggestionDebounceTask;
     private boolean suppressSuggestions = false;
     private boolean programmaticSearchTextChange = false;
@@ -248,6 +278,9 @@ public class MainActivity extends Activity {
     private View profileAvatarTutorialTarget;
     private View profileFavoriteTutorialTarget;
     private View profileFriendTutorialTarget;
+    private ViewGroup profilePhotoTutorialRow;
+    private ViewGroup profileSelectedBadgeTutorialRow;
+    private final ArrayList<ViewGroup> profileGridBadgeTutorialRows = new ArrayList<>();
     private boolean currentProfilePrivate = false;
     private volatile int activeSearchToken = 0;
     private volatile boolean searchInProgress = false;
@@ -263,8 +296,6 @@ public class MainActivity extends Activity {
     private float displayedProfileProgressPct;
     private ValueAnimator profileProgressAnimator;
     private float profileProgressTarget;
-    private final WeakHashMap<View, Boolean> profileProgressFills = new WeakHashMap<>();
-    private final WeakHashMap<TextView, Boolean> profileProgressLabels = new WeakHashMap<>();
     // Em aparelhos mais fracos, várias respostas progressivas podem chegar quase
     // juntas. Coalescemos redesenhos completos para não destruir/recriar toda a UI
     // várias vezes no mesmo intervalo curto.
@@ -277,14 +308,17 @@ public class MainActivity extends Activity {
     private long progressivePublishGeneration;
     private volatile ProfileResult activeRenderedProfile = null;
     private ProfileSectionsView profileSectionsView;
+    private ProfileCollections profileCollections;
     private String renderedSectionsKey = "";
     private ProfileUiState pendingProfileRestore;
     private boolean restoringProfile;
     private int restoredPageLoads;
+    private boolean stoppedInBackground;
+    private static final int PROFILE_RESUME_MAX_BYTES = 8 * 1024 * 1024;
     // Fonte viva do perfil atual. Estados de UI que mudam durante um carregamento
     // progressivo também são gravados aqui, evitando que um snapshot posterior
     // reverta a escolha do usuário.
-    private ProfileResult activeProfileSource = null;
+    private volatile ProfileResult activeProfileSource;
     private String lastRememberedOpenedProfileKey = "";
     private final ArrayDeque<ProfileResult> profileHistory = new ArrayDeque<>();
     private static final int PROFILE_HISTORY_LIMIT = 25;
@@ -300,11 +334,13 @@ public class MainActivity extends Activity {
     private static final String TAG_STYLES_CAROUSEL_ROW = "styles_carousel_row";
     private static final String TAG_STYLES_CAROUSEL_TITLE = "styles_carousel_title";
     private static final String TAG_PHOTOS_CAROUSEL_ROW = "photos_carousel_row";
+    private static final String TAG_DELETED_PHOTOS_ROW = "deleted_photos_carousel_row";
     private static final String TAG_PHOTOS_CAROUSEL_TITLE = "photos_carousel_title";
     private static final String TAG_HORIZONTAL_CAROUSEL_LOADER = "horizontal_carousel_loader";
     private static final String TAG_STYLE_ITEM_PREFIX = "style_carousel_item|";
     private static final String TAG_PHOTO_ITEM_PREFIX = "photo_carousel_item|";
     private static final String PREFS = "toxic_search_settings";
+    private static final String PREF_ANIMATIONS_ENABLED = "appearance_animations_enabled";
     private static final String PREF_MAX_PROFILES = "max_profiles";
     private static final String PREF_CACHE_DAYS = "cache_days";
     private static final String PREF_MAX_CACHE_MB = "max_cache_mb";
@@ -312,6 +348,7 @@ public class MainActivity extends Activity {
     private static final String PREF_OPENED_HISTORY = "opened_profiles_history";
     private static final String PREF_FAVORITES = "favorite_profiles";
     private static final String PREF_NOTIFY_FAVORITE_ONLINE = "notify_favorite_online";
+    private static final String PREF_DEBUG_HABBODEX_ENABLED = "debug_habbodex_enabled";
     private static final String PREF_FAVORITE_ONLINE_STATES = "favorite_online_states";
     private static final String PREF_VISUAL_EDITOR_FIGURE = "visual_editor_figure";
     private static final String PREF_VISUAL_EDITOR_GENDER = "visual_editor_gender";
@@ -325,21 +362,25 @@ public class MainActivity extends Activity {
     private static final String PREF_PROFILE_FEATURES_TUTORIAL_VERSION = "profile_features_tutorial_version";
     private static final String PREF_FRIEND_CARD_TUTORIAL_VERSION = "friend_card_tutorial_version";
     private static final String PREF_VISUAL_ITEM_TUTORIAL_VERSION = "visual_item_tutorial_version";
+    private static final String PREF_PHOTO_TUTORIAL_VERSION = "profile_photo_tutorial_version";
+    private static final String PREF_BADGE_TUTORIAL_VERSION = "profile_badge_tutorial_version";
     private static final int CURRENT_PROFILE_FEATURES_TUTORIAL_VERSION = 2;
     private static final int CURRENT_VISUAL_ITEM_TUTORIAL_VERSION = 1;
-    private ValueAnimator tutorialPulseAnimator;
-    private FrameLayout tutorialOverlayView;
+    private TutorialSpotlight tutorialOverlayView;
+    private int mainTutorialStep;
+    private int profileTutorialStep;
+    private int lastProfileHintScrollY = -1;
+    private final Runnable profileTutorialCheck = this::maybeShowProfileFeaturesTutorial;
     private View mainTutorialSettingsTarget;
     private View mainTutorialSearchTarget;
     private View mainTutorialVisualsTarget;
     private View mainTutorialFavoritesTarget;
-    private boolean profileFeatureTutorialRunning = false;
-    private FrameLayout visualTutorialOverlayView;
     private View visualItemTutorialTarget;
-    private boolean visualItemTutorialScheduled = false;
-    private boolean visualItemTutorialRunning = false;
     private static final long FAVORITES_REFRESH_COOLDOWN_MS = 15L * 1000L;
     private ScrollView mainScroll;
+    private Runnable hideMainNavigationForPaging;
+    private Runnable revealMainNavigationForTutorial;
+    private View mainBottomNavigation;
     private LinearLayout pullRefreshChip;
     private CircularPullProgressView pullRefreshSpinner;
     private TextView pullRefreshText;
@@ -360,6 +401,10 @@ public class MainActivity extends Activity {
     private volatile int selectedBadgeDateLookupRunningToken = 0;
     private ImageView selectedHotelFlag;
     private LinearLayout sponsorsSection;
+    private FrameLayout homePhotosHost;
+    private HotelPhotoFeed homePhotoFeed;
+    private final Object hotelPhotoCacheLock = new Object();
+    private static final long HOTEL_PHOTO_CACHE_MAX_AGE_MS = 24L * 60L * 60L * 1000L;
     private FrameLayout sponsorsCarouselHost;
     private HorizontalScrollView sponsorsCarouselScroll;
     private LinearLayout sponsorsCarouselRow;
@@ -431,7 +476,15 @@ public class MainActivity extends Activity {
     private static final String PREF_SUPPORTER_VERIFIED_TOKEN = "supporter_verified_token";
     private static final String PREF_SUPPORTER_VERIFIED_UNTIL_MS = "supporter_verified_until_ms";
     private static final String PREF_SUPPORTER_VERIFIED_EXPIRES_AT_MS = "supporter_verified_expires_at_ms";
-    private boolean openingSplashShownThisSession = false;
+    private boolean startupComplete;
+    private boolean startupPermissionRequested;
+    private static final long OPENING_TIMEOUT_MS = 9_000L;
+    private OpeningLoad openingLoad;
+    private FrameLayout openingHost;
+    private LogoLoadingView openingSplash, resumeSplash;
+    private Dialog resumeSplashWindow;
+    private boolean openingReleasing;
+    private final Runnable openingTimeout = this::reachOpeningDeadline;
     private JSONObject visualFigureDataCache = null;
     private long visualFigureDataLoadedAt = 0L;
     private static final String VISUAL_FIGUREDATA_URL = "https://atoxic.com.br/tools/converter_figuredata.php?json=1";
@@ -467,7 +520,7 @@ public class MainActivity extends Activity {
     private final Set<String> acknowledgementRequestsInFlight = new HashSet<>();
     private final Map<String, Runnable> acknowledgementRetryRunnables = new HashMap<>();
     private long lastFavoritesPullRefreshAt = 0L;
-    private volatile boolean appInForeground = true;
+    private volatile boolean appInForeground = false;
     private static final long FAVORITE_ONLINE_FOREGROUND_INTERVAL_MS = 15L * 1000L;
     private static final long FAVORITE_ONLINE_BACKGROUND_INTERVAL_MS = 60L * 1000L;
     private static final long ACCESS_GATE_BLOCKED_RECHECK_MS = 3L * 1000L;
@@ -559,6 +612,7 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle b) {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         super.onCreate(b);
+        reconnectNoticeShown = b != null && b.getBoolean(STATE_RECONNECT_NOTICE_SHOWN);
         pendingProfileRestore = ProfileUiState.read(b);
         try {
             if (getActionBar() != null) getActionBar().hide();
@@ -571,31 +625,70 @@ public class MainActivity extends Activity {
         }
         if (pendingProfileRestore != null) currentHotelKey = normalizeHotelKey(pendingProfileRestore.hotel);
         loadAppearancePreferences();
+        applySystemBarsForTheme(getWindow());
+        boolean restoring = b != null;
+        ProfileUiState state = pendingProfileRestore;
+        boolean availabilityKnown = restoring && b.getBoolean(STATE_HABBODEX_KNOWN);
+        boolean available = restoring && b.getBoolean(STATE_HABBODEX_AVAILABLE);
+        android.util.AtomicFile file = restoring && state != null ? profileResumeFile() : null;
+        openingLoad = new OpeningLoad(restoring);
+        openingHost = new FrameLayout(this);
+        openingSplash = new LogoLoadingView();
+        openingHost.addView(openingSplash, new FrameLayout.LayoutParams(-1, -1));
+        setContentView(openingHost);
+        applySafeAreaInsets(getWindow(), openingSplash);
+        uiHandler.postDelayed(openingTimeout, OPENING_TIMEOUT_MS);
+        executor.execute(() -> {
+            loadStartupState();
+            ProfileResumeSnapshot snapshot = file == null ? null : readProfileResume(file, state);
+            uiHandler.post(() -> {
+                if (activityDestroyed || isFinishing()) return;
+                if (restoring) {
+                    habbodexAvailabilityKnown = availabilityKnown || !debugHabbodexEnabled;
+                    habbodexAvailable = available && debugHabbodexEnabled;
+                    finishOpeningStep(OpeningLoad.Step.SAVED_STATE);
+                }
+                completeStartup(snapshot, restoring);
+            });
+        });
+    }
+
+    private void loadStartupState() {
+        if (BuildConfig.DEBUG) {
+            debugHabbodexEnabled = getSharedPreferences(PREFS, MODE_PRIVATE)
+                    .getBoolean(PREF_DEBUG_HABBODEX_ENABLED, true);
+        }
         clearLegacyApiProfileCache();
         habboFont = Typeface.createFromAsset(getAssets(), "fonts/ubuntu_habbo.ttf");
-        applySystemBarsForTheme(getWindow());
         loadOpenedProfilesHistory();
         loadFavoriteProfiles();
         loadFavoriteOnlineStatesFromPrefs();
         notifyFavoriteOnline = getSharedPreferences(PREFS, MODE_PRIVATE).getBoolean(PREF_NOTIFY_FAVORITE_ONLINE, true);
         loadVisualEditorState();
         loadCachedSupporterEntitlement();
+    }
+
+    private void completeStartup(ProfileResumeSnapshot snapshot, boolean restoring) {
+        if (activityDestroyed || isFinishing() || startupComplete) return;
         buildUi();
+        startupComplete = true;
+        if (restoring && pendingProfileRestore != null && FavoriteNotifications.profileFromIntent(getIntent()) == null) {
+            restoreProfileScreen(snapshot);
+        }
         startAccessGateMonitoring();
         initBillingClient();
         if (!supporterPurchaseToken.isEmpty()) {
             syncSupporterStatusWithBackend(supporterPurchaseToken, false);
         }
-        refreshSponsors();
-        requestFavoriteNotificationPermissionIfNeeded();
-        startFavoriteOnlineWatcher();
         updateFavoriteOnlineAlarm();
-        if (!handleFavoriteProfileIntent(getIntent()) && pendingProfileRestore != null) uiHandler.post(this::restoreProfileScreen);
+        if (appInForeground) resumeMainActivity();
+        finishOpeningStep(OpeningLoad.Step.APP);
     }
+
     @Override protected void onNewIntent(Intent intent) {
         super.onNewIntent(intent);
         setIntent(intent);
-        handleFavoriteProfileIntent(intent);
+        if (startupComplete && openingLoad == null) handleFavoriteProfileIntent(intent);
     }
 
     private boolean handleFavoriteProfileIntent(Intent intent) {
@@ -621,8 +714,18 @@ public class MainActivity extends Activity {
     }
 
     private void showTrackedDialog(Dialog dialog) {
+        dismissTutorialOverlay(tutorialOverlayView);
+        Window window = dialog.getWindow();
+        if (window != null && !animationsEnabled()) window.setWindowAnimations(0);
         appDialogs.add(dialog);
         dialog.show();
+    }
+
+    private void showProfileDetailDialog(Dialog dialog, View content) {
+        Window window = dialog.getWindow();
+        if (window != null) window.setWindowAnimations(0);
+        showTrackedDialog(dialog);
+        motion.show(content, 0f, 24, 0L);
     }
 
     private void dismissAppDialogs() {
@@ -684,12 +787,17 @@ public class MainActivity extends Activity {
     private void applySystemBarsForTheme(Window window) {
         if (window == null) return;
 
-        if (Build.VERSION.SDK_INT < 35) WindowCompat.setDecorFitsSystemWindows(window, false);
+        if (Build.VERSION.SDK_INT < 35) {
+            WindowCompat.setDecorFitsSystemWindows(window, false);
+            window.clearFlags(WindowManager.LayoutParams.FLAG_TRANSLUCENT_STATUS);
+            window.addFlags(WindowManager.LayoutParams.FLAG_DRAWS_SYSTEM_BAR_BACKGROUNDS);
+            window.setStatusBarColor(screenBackgroundColor());
+        }
         WindowInsetsControllerCompat controller = WindowCompat.getInsetsController(
                 window,
                 window.getDecorView()
         );
-        controller.setAppearanceLightStatusBars(Build.VERSION.SDK_INT >= 35 && lightTheme);
+        controller.setAppearanceLightStatusBars(lightTheme);
         controller.setAppearanceLightNavigationBars(Build.VERSION.SDK_INT >= 35 && lightTheme);
     }
 
@@ -1386,13 +1494,94 @@ public class MainActivity extends Activity {
 
 
 
+    @Override protected void onStart() {
+        super.onStart();
+        if (!stoppedInBackground || !startupComplete || openingLoad != null || screen == null) return;
+        showResumeSplash();
+    }
+
+    private void showResumeSplash() {
+        resumeSplash = new LogoLoadingView();
+        screen.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        boolean overDialog = appDialogs.stream().anyMatch(dialog -> dialog != null && dialog.isShowing());
+        if (overDialog) {
+            Dialog splashWindow = new Dialog(this, R.style.AppTheme);
+            resumeSplashWindow = splashWindow;
+            splashWindow.setCancelable(false);
+            splashWindow.setContentView(resumeSplash);
+            Window window = splashWindow.getWindow();
+            window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+            window.clearFlags(WindowManager.LayoutParams.FLAG_DIM_BEHIND);
+            window.setWindowAnimations(0);
+            applySafeAreaInsets(window, resumeSplash);
+            splashWindow.show();
+            window.setLayout(-1, -1);
+        } else {
+            FrameLayout content = findViewById(android.R.id.content);
+            content.addView(resumeSplash, new FrameLayout.LayoutParams(-1, -1));
+            applySafeAreaInsets(getWindow(), resumeSplash);
+        }
+        resumeSplash.setProgress(25);
+    }
+
     @Override protected void onResume() {
         super.onResume();
         appInForeground = true;
+        if (stoppedInBackground && habbodexAvailable) {
+            habbodexProbeFailures = 0;
+            nextHabbodexProbeAtMs = 0L;
+        }
+        stoppedInBackground = false;
         FavoriteRefreshCoordinator.foreground = true;
-        friendPresence.resume();
         backNavigation.install(this, this::handleAppBack);
+        if (!startupComplete) return;
+        LogoLoadingView splash = resumeSplash;
+        if (splash == null) resumeMainActivity();
+        else androidx.core.view.OneShotPreDrawListener.add(splash, () ->
+                splash.postOnAnimation(() -> resumeWithSplash(splash)));
+    }
+
+    private void resumeWithSplash(LogoLoadingView splash) {
+        if (!appInForeground || activityDestroyed || resumeSplash != splash) return;
+        resumeMainActivity();
+        splash.setProgress(65);
+        androidx.core.view.OneShotPreDrawListener.add(splash, () -> splash.postOnAnimation(() -> {
+            if (!appInForeground || activityDestroyed || resumeSplash != splash) return;
+            splash.setProgress(100);
+            if (animationsEnabled()) {
+                splash.animate().setStartDelay(160L).alpha(0f).setDuration(140L)
+                        .withEndAction(() -> finishResumeSplash(splash)).start();
+            } else finishResumeSplash(splash);
+        }));
+    }
+
+    private void finishResumeSplash(LogoLoadingView splash) {
+        if (resumeSplash != splash) return;
+        clearResumeSplash();
+        if (!appInForeground || activityDestroyed) return;
+        maybeShowReconnectNotice();
+        if (accessGateReason != AccessGateReason.NONE) showAccessGate(accessGateReason);
+        resumeHomeInteractions();
+    }
+
+    private void clearResumeSplash() {
+        if (resumeSplash == null) return;
+        resumeSplash.animate().cancel();
+        if (resumeSplashWindow == null) detachViewFromParent(resumeSplash);
+        else {
+            resumeSplashWindow.dismiss();
+            resumeSplashWindow = null;
+        }
+        resumeSplash = null;
+        if (screen != null) screen.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+    }
+
+    private void resumeMainActivity() {
+        friendPresence.resume();
         if (!accessProbeRunning) requestAccessGateCheck();
+        checkHabbodexAvailability();
+        updateReconnectButton();
+        if (homePhotoFeed != null && homePhotoFeed.initialPageFailed) homePhotoFeed.loadNextPage();
         loadFavoriteOnlineStatesFromPrefs();
         updateFavoriteOnlineBadgeText();
         uiHandler.removeCallbacks(supporterTicker);
@@ -1401,22 +1590,70 @@ public class MainActivity extends Activity {
         ensureBillingReady();
         querySupporterPurchases();
         refreshSponsors();
+        updateHotelPhotoFeed();
         checkFavoriteOnlineNotifications();
+        if (openingLoad == null && resumeSplash == null) resumeHomeInteractions();
+    }
+
+    private void resumeHomeInteractions() {
+        if (!startupPermissionRequested) {
+            startupPermissionRequested = true;
+            requestFavoriteNotificationPermissionIfNeeded();
+        }
+        scheduleProfileTutorialCheck();
+        maybeShowFirstRunTutorial();
     }
 
     @Override protected void onPause() {
         appInForeground = false;
+        uiHandler.removeCallbacks(habbodexRetry);
+        cancelHabbodexProbe();
+        dismissReconnectNotice();
+        stopReconnectAnimation();
         FavoriteRefreshCoordinator.foreground = false;
         friendPresence.pause();
         if (favoriteOnlineWatcher != null) uiHandler.removeCallbacks(favoriteOnlineWatcher);
         uiHandler.removeCallbacks(accessGateRecheckRunnable);
         uiHandler.removeCallbacks(supporterTicker);
+        uiHandler.removeCallbacks(profileTutorialCheck);
         startFavoriteOnlineWatcher();
         super.onPause();
     }
 
+    @Override protected void onStop() {
+        stoppedInBackground = true;
+        clearResumeSplash();
+        super.onStop();
+    }
+
+    @Override public void onWindowFocusChanged(boolean hasFocus) {
+        super.onWindowFocusChanged(hasFocus);
+        if (hasFocus) applySystemBarsForTheme(getWindow());
+        if (hasFocus && startupComplete) {
+            maybeShowReconnectNotice();
+            maybeShowFirstRunTutorial();
+            scheduleProfileTutorialCheck();
+        }
+    }
+
     @Override protected void onSaveInstanceState(Bundle out) {
         super.onSaveInstanceState(out);
+        out.putBoolean(STATE_RECONNECT_NOTICE_SHOWN, reconnectNoticeShown);
+        out.putBoolean(STATE_HABBODEX_KNOWN, habbodexAvailabilityKnown);
+        out.putBoolean(STATE_HABBODEX_AVAILABLE, habbodexAvailable);
+        if (pendingProfileRestore != null) {
+            pendingProfileRestore.write(out);
+            return;
+        }
+        if (searchInProgress && searchInput != null && !activeSearchNick.isEmpty()) {
+            ProfileUiState state = new ProfileUiState();
+            state.id = loadingProfileUniqueIdHint;
+            state.name = searchInput.getText().toString().trim();
+            state.figure = loadingProfileFigureHint;
+            state.hotel = currentHotelKey;
+            state.write(out);
+            return;
+        }
         ProfileResult profile = activeRenderedProfile;
         if (profile == null || startScreenVisible) return;
         ProfileUiState state = new ProfileUiState();
@@ -1428,12 +1665,71 @@ public class MainActivity extends Activity {
         state.scrollY = mainScroll == null ? 0 : mainScroll.getScrollY();
         state.photosX = readCarouselScrollX(TAG_PHOTOS_CAROUSEL_ROW, photosScrollX);
         state.stylesX = readCarouselScrollX(TAG_STYLES_CAROUSEL_ROW, stylesScrollX);
+        saveProfileResume(state, profile);
         state.write(out);
     }
 
-    private void restoreProfileScreen() {
+    private android.util.AtomicFile profileResumeFile() {
+        return new android.util.AtomicFile(new File(getCacheDir(), "profile-resume-" + getTaskId() + ".json"));
+    }
+
+    private void saveProfileResume(ProfileUiState state, ProfileResult profile) {
+        ProfileResult source = activeProfileSource;
+        boolean same = source != null && isCurrentProfileResult(source, source.searchToken);
+        ProfileResult official = same ? source.officialFallback : null;
+        boolean historyLoaded = same && source.historyRequested && !profileSectionsInProgress;
+        try {
+            String key = UUID.randomUUID().toString();
+            JSONObject collections = profileCollections == null ? null : profileCollections.saveForResume();
+            byte[] data = ProfileResumeSnapshot.encode(key, profile, official, historyLoaded, collections)
+                    .toString().getBytes(java.nio.charset.StandardCharsets.UTF_8);
+            if (data.length > PROFILE_RESUME_MAX_BYTES) return;
+            android.util.AtomicFile file = profileResumeFile();
+            FileOutputStream output = file.startWrite();
+            try {
+                output.write(data);
+                file.finishWrite(output);
+                state.snapshotKey = key;
+            } catch (IOException error) {
+                file.failWrite(output);
+                throw error;
+            }
+        } catch (IOException | JSONException error) {
+            AppDiagnostics.failure("save_profile_resume", error);
+        }
+    }
+
+    private ProfileResumeSnapshot readProfileResume(android.util.AtomicFile file, ProfileUiState state) {
+        if (state == null || state.snapshotKey.isEmpty()) return null;
+        try (FileInputStream input = file.openRead()) {
+            if (input.getChannel().size() > PROFILE_RESUME_MAX_BYTES) return null;
+            return ProfileResumeSnapshot.decode(new JSONObject(readAll(input)), state);
+        } catch (FileNotFoundException discarded) {
+            return null;
+        } catch (IOException | JSONException error) {
+            AppDiagnostics.failure("read_profile_resume", error);
+            return null;
+        }
+    }
+
+    private void restoreProfileScreen(ProfileResumeSnapshot snapshot) {
         ProfileUiState state = pendingProfileRestore;
         if (state == null || activityDestroyed) return;
+        if (snapshot != null) {
+            ProfileResult source = snapshot.profile;
+            source.searchToken = activeSearchToken;
+            if (source.officialFallback == null) source.officialFallback = createOfficialFallback(source);
+            source.officialFallback.searchToken = activeSearchToken;
+            activeProfileSource = source;
+            currentLoadedNick = normalizeNickKey(state.id.isEmpty() ? state.name : state.id);
+            setSearchTextProgrammatically(state.name);
+            renderProfile(copyProfileForDisplay(source), snapshot.collections, false);
+            if (!source.officialFallback.officialProfileAttempted || !source.officialFallback.officialPhotosAttempted
+                    || (habbodexAvailable && !source.historyRequested)) {
+                startProgressiveProfileLoading(source, source.searchToken, 0L);
+            }
+            return;
+        }
         restoringProfile = true;
         try {
             loadingProfileFigureHint = state.figure;
@@ -1475,8 +1771,9 @@ public class MainActivity extends Activity {
             return;
         }
         pendingProfileRestore = null;
-        if (mainScroll != null) mainScroll.post(() -> {
-            if (activeRenderedProfile == profile && mainScroll != null) mainScroll.scrollTo(0, state.scrollY);
+        ScrollView scroll = mainScroll;
+        if (scroll != null) androidx.core.view.OneShotPreDrawListener.add(scroll, () -> {
+            if (activeRenderedProfile == profile && mainScroll == scroll) scroll.scrollTo(0, state.scrollY);
         });
     }
 
@@ -1492,7 +1789,6 @@ public class MainActivity extends Activity {
                 screen.requestLayout();
                 screen.invalidate();
                 if (tutorialOverlayView != null) tutorialOverlayView.invalidate();
-                if (visualTutorialOverlayView != null) visualTutorialOverlayView.invalidate();
                 if (mainScroll != null) mainScroll.requestLayout();
             });
         }
@@ -1500,12 +1796,23 @@ public class MainActivity extends Activity {
 
     @Override protected void onDestroy() {
         activityDestroyed = true;
+        motion.setEnabled(false);
+        uiHandler.removeCallbacks(openingTimeout);
+        uiHandler.removeCallbacks(habbodexRetry);
+        cancelHabbodexProbe();
+        if (isFinishing()) profileResumeFile().delete();
+        dismissReconnectNotice();
+        stopReconnectAnimation();
+        if (openingSplash != null) openingSplash.animate().cancel();
+        clearResumeSplash();
+        clearHotelPhotoFeed();
         if (profileProgressAnimator != null) profileProgressAnimator.cancel();
         dismissAppDialogs();
 
-        cancelTutorialPulseAnimation();
+        dismissTutorialOverlay(tutorialOverlayView);
+        uiHandler.removeCallbacks(profileTutorialCheck);
         stopAccessGateMonitoring();
-        if (suggestionDebounceTask != null) uiHandler.removeCallbacks(suggestionDebounceTask);
+        cancelSuggestionWork();
         cancelSupporterStatusRetry();
         cancelSupporterTutorialRetry();
         resetBillingConnectionRetry();
@@ -1529,6 +1836,7 @@ public class MainActivity extends Activity {
         friendPresence.close();
         backNavigation.dispose(this);
         favoritesExecutor.shutdown();
+        habbodexProbeExecutor.shutdownNow();
         profileRequestsExecutor.shutdownNow();
         profileSectionsExecutor.shutdownNow();
         executor.shutdownNow();
@@ -1600,6 +1908,7 @@ public class MainActivity extends Activity {
             accessProbeGeneration++;
             if (accessProbeRunning) accessProbeRerunRequested = true;
             showAccessGate(AccessGateReason.OFFLINE);
+            reachOpeningDeadline();
             scheduleNextAccessGateCheck();
             return;
         }
@@ -1608,7 +1917,7 @@ public class MainActivity extends Activity {
 
         // Enquanto o Android ainda não validou a rede, bloqueia a interface.
         // A sondagem verifica os serviços usados pelo aplicativo.
-        if (!validated) showAccessGate(AccessGateReason.OFFLINE);
+        if (!validated && activeRenderedProfile == null) showAccessGate(AccessGateReason.OFFLINE);
 
         if (accessProbeRunning) {
             accessProbeGeneration++;
@@ -1726,11 +2035,15 @@ public class MainActivity extends Activity {
             dismissAccessGate();
             return;
         }
+        if (openingLoad != null || resumeSplash != null) {
+            accessGateReason = reason;
+            return;
+        }
         if (accessGateReason == reason && accessGateDialog != null && accessGateDialog.isShowing()) return;
         dismissAccessGate();
         accessGateReason = reason;
 
-        final Dialog dialog = new Dialog(this);
+        final Dialog dialog = new Dialog(this, R.style.AppTheme);
         dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
         dialog.setCancelable(false);
         dialog.setCanceledOnTouchOutside(false);
@@ -1786,7 +2099,7 @@ public class MainActivity extends Activity {
 
         LinearLayout status = new LinearLayout(this);
         status.setGravity(Gravity.CENTER);
-        ProgressBar spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+        ProgressBar spinner = loadingSpinner(android.R.attr.progressBarStyleSmall);
         spinner.setIndeterminate(true);
         if (Build.VERSION.SDK_INT >= 21) spinner.setIndeterminateTintList(ColorStateList.valueOf(purple));
         status.addView(spinner, new LinearLayout.LayoutParams(dp(18), dp(18)));
@@ -1829,11 +2142,13 @@ public class MainActivity extends Activity {
     private void buildUi() {
         String previousQuery = searchInput == null ? "" : searchInput.getText().toString();
         dismissProfileSearchDialog();
+        dismissReconnectNotice();
+        stopReconnectAnimation();
+        clearHotelPhotoFeed();
         tutorialGeneration++;
         tutorialScheduled = false;
-        cancelTutorialPulseAnimation();
-        if (tutorialOverlayView != null) detachViewFromParent(tutorialOverlayView);
-        tutorialOverlayView = null;
+        dismissTutorialOverlay(tutorialOverlayView);
+        uiHandler.removeCallbacks(profileTutorialCheck);
         selectedBadgesLiveHost = null;
         selectedBadgesLiveToken = 0;
         pruneFloatingProfileProgressViews(true);
@@ -1847,6 +2162,10 @@ public class MainActivity extends Activity {
         attachFloatingProfileProgressIndicator(screen, true);
         ScrollView scroll = new ScrollView(this);
         mainScroll = scroll;
+        mainScrollUserTouching = false;
+        hideMainNavigationForPaging = null;
+        revealMainNavigationForTutorial = null;
+        mainBottomNavigation = null;
         scroll.getViewTreeObserver().addOnScrollChangedListener(this::updateFloatingProfileProgressIndicators);
         scroll.setFillViewport(true);
         scroll.setVerticalScrollBarEnabled(false);
@@ -1854,7 +2173,10 @@ public class MainActivity extends Activity {
         scroll.setOnTouchListener((v, event) -> {
             int action = event.getActionMasked();
             if (action == MotionEvent.ACTION_DOWN) mainScrollUserTouching = true;
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) mainScrollUserTouching = false;
+            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                mainScrollUserTouching = false;
+                scheduleProfileTutorialCheck();
+            }
             return false;
         });
         root = new LinearLayout(this);
@@ -1864,6 +2186,7 @@ public class MainActivity extends Activity {
         screen.addView(scroll, new FrameLayout.LayoutParams(-1, -1));
 
         LinearLayout header = new LinearLayout(this);
+        homeHeader = header;
         header.setOrientation(LinearLayout.HORIZONTAL);
         header.setGravity(Gravity.CENTER_VERTICAL);
         LinearLayout brand = new LinearLayout(this);
@@ -1881,6 +2204,24 @@ public class MainActivity extends Activity {
         hotel.addView(text("  Habbo " + hotelLabel(currentHotelKey), 12, themeMutedColor(), false));
         brand.addView(hotel, lp(-2, -2, 0, 4, 0, 0));
         header.addView(brand, new LinearLayout.LayoutParams(0, -2, 1));
+        reconnectButton = new FrameLayout(this);
+        int reconnectTint = lightTheme ? 0xffa54a13 : 0xffffa265;
+        reconnectButton.setBackground(ripple(round(
+                ColorUtils.compositeColors(adjustAlpha(reconnectTint, .11f), subtleSurfaceColor()),
+                dp(16), Color.TRANSPARENT, 0)));
+        reconnectButton.setFocusable(true);
+        reconnectIcon = new ImageView(this);
+        reconnectIcon.setImageDrawable(new ToxicIcons("reconnect", reconnectTint));
+        reconnectIcon.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        reconnectButton.addView(reconnectIcon, new FrameLayout.LayoutParams(dp(24), dp(24), Gravity.CENTER));
+        reconnectButton.setOnClickListener(v -> {
+            dismissReconnectNotice();
+            checkHabbodexAvailability(true);
+        });
+        LinearLayout.LayoutParams reconnectLayout = new LinearLayout.LayoutParams(dp(48), dp(48));
+        reconnectLayout.setMarginEnd(dp(8));
+        header.addView(reconnectButton, reconnectLayout);
+        updateReconnectButton();
         header.addView(uiIconButton("history", t(R.string.profile_history), this::showOpenedProfilesHistoryDialog),
                 new LinearLayout.LayoutParams(dp(48), dp(48)));
         View searchIcon = uiIconButton("search", t(R.string.search_button), this::showProfileSearchDialog);
@@ -1899,14 +2240,15 @@ public class MainActivity extends Activity {
         searchInput.setHintTextColor(themeMutedColor());
         searchInput.setTextColor(primaryTextColor());
         searchInput.setTextSize(16);
-        searchInput.setTypeface(habboTypeface());
+        applyHabboFont(searchInput);
         searchInput.setPadding(dp(16), 0, dp(16), 0);
+        ToxicIcons searchFieldIcon = new ToxicIcons("search", themeMutedColor());
+        searchFieldIcon.setBounds(0, 0, dp(20), dp(20));
+        searchInput.setCompoundDrawablesRelative(searchFieldIcon, null, null, null);
+        searchInput.setCompoundDrawablePadding(dp(12));
         searchInput.setBackground(round(subtleSurfaceColor(), dp(16), dialogStrokeColor(), 1));
         searchInput.setCursorVisible(false);
-        searchInput.setOnFocusChangeListener((v, hasFocus) -> {
-            searchInput.setCursorVisible(hasFocus);
-            if (!hasFocus) setSuggestionsVisible(false);
-        });
+        searchInput.setOnFocusChangeListener((v, hasFocus) -> ((EditText) v).setCursorVisible(hasFocus));
         suggestionsScroll = new ScrollView(this);
         suggestionsScroll.setVisibility(View.GONE);
         suggestionsScroll.setVerticalScrollBarEnabled(false);
@@ -1921,11 +2263,11 @@ public class MainActivity extends Activity {
         suggestionsScroll.addView(suggestionsBox, new ScrollView.LayoutParams(-1, -2));
         searchBtn = new Button(this);
         searchBtn.setText(t(R.string.search_button));
-        searchBtn.setTextColor(accentOnColor());
+        searchBtn.setTextColor(primaryTextColor());
         searchBtn.setTextSize(15);
         searchBtn.setAllCaps(false);
         searchBtn.setTypeface(Typeface.create("sans-serif-medium", Typeface.NORMAL));
-        searchBtn.setBackground(ripple(grad(dp(16), purple2, purple)));
+        searchBtn.setBackground(ripple(accentButtonBackground(dp(16))));
         searchBtn.setOnClickListener(v -> submitProfileSearch());
         searchInput.setOnEditorActionListener((v, actionId, event) -> {
             if (actionId != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH
@@ -1936,7 +2278,7 @@ public class MainActivity extends Activity {
         bindNickSuggestions();
         setSearchTextProgrammatically(previousQuery);
 
-        progress = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+        progress = loadingSpinner(android.R.attr.progressBarStyleSmall);
         progress.setVisibility(View.GONE);
         statusText = text("", 14, themeMutedColor(), false);
         statusText.setGravity(Gravity.CENTER);
@@ -1947,6 +2289,9 @@ public class MainActivity extends Activity {
         root.addView(resultWrap, lp(-1, -2, 0, 0, 0, 0));
         sponsorsSection = buildSponsorsSection();
         root.addView(sponsorsSection, lp(-1, -2, 0, 8, 0, 8));
+        homePhotosHost = new FrameLayout(this);
+        homePhotosHost.setVisibility(View.GONE);
+        root.addView(homePhotosHost, lp(-1, -2, 0, sectionSpacing(), 0, 0));
 
         pullRefreshChip = new LinearLayout(this);
         pullRefreshChip.setGravity(Gravity.CENTER_VERTICAL);
@@ -1963,11 +2308,15 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams pullLp = new FrameLayout.LayoutParams(-2, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         pullLp.topMargin = dp(12);
         screen.addView(pullRefreshChip, pullLp);
-        setContentView(screen);
+        if (openingHost == null) setContentView(screen);
+        else {
+            screen.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            openingHost.addView(screen, 0, new FrameLayout.LayoutParams(-1, -1));
+        }
         applySafeAreaInsets(getWindow(), screen);
-        showStartState();
-        if (!openingSplashShownThisSession) showOpeningSplashOverlay();
-        else bindBottomNavigationAutoHide(mainScroll, addBottomNavigation(screen, 0, null));
+        if (pendingProfileRestore == null) showStartState();
+        else setStartScreenVisible(false);
+        bindBottomNavigationAutoHide(mainScroll, addBottomNavigation(screen, 0, null));
         maybeShowFirstRunTutorial();
         if (habbodexWebView != null) attachHabbodexWebViewHidden();
     }
@@ -1994,11 +2343,12 @@ public class MainActivity extends Activity {
         return Color.rgb(123, 83, 202);
     }
     private int accentTextColor() {
-        int surface = dialogFillColor();
-        int target = lightTheme ? Color.BLACK : Color.WHITE;
+        return readableAccent(dialogFillColor(), lightTheme ? Color.BLACK : Color.WHITE);
+    }
+    private int readableAccent(int background, int target) {
         for (int i = 0; i <= 20; i++) {
             int candidate = mixColor(purple, target, i / 20f);
-            if (ColorUtils.calculateContrast(candidate, surface) >= 4.5) return candidate;
+            if (ColorUtils.calculateContrast(candidate, background) >= 4.5) return candidate;
         }
         return target;
     }
@@ -2006,6 +2356,24 @@ public class MainActivity extends Activity {
         return ColorUtils.calculateContrast(Color.BLACK, purple2) > ColorUtils.calculateContrast(Color.WHITE, purple)
                 ? Color.BLACK : Color.WHITE;
     }
+    private int appearanceChoiceBorderColor() {
+        return ColorUtils.calculateContrast(purple, dialogFillColor()) < 3 ? accentTextColor() : purple;
+    }
+
+    private int appearanceChoiceFillColor() {
+        int tint = lightTheme ? appearanceChoiceBorderColor() : purple;
+        return adjustAlpha(tint, lightTheme ? .08f : .17f);
+    }
+
+    private Drawable appearanceChoiceBackground(int radius, boolean selected) {
+        return selected ? accentButtonBackground(radius)
+                : round(subtleSurfaceColor(), radius, Color.TRANSPARENT, 0);
+    }
+
+    private Drawable accentButtonBackground(int radius) {
+        return round(appearanceChoiceFillColor(), radius, appearanceChoiceBorderColor(), 1);
+    }
+
     private void loadAppearancePreferences() {
         SharedPreferences prefs = getSharedPreferences(PREFS, MODE_PRIVATE);
         accentKey = prefs.getString("appearance_accent", "violet");
@@ -2015,6 +2383,7 @@ public class MainActivity extends Activity {
         }
         shapeKey = prefs.getString("appearance_shape", "square");
         compactUi = prefs.getBoolean("appearance_compact", false);
+        motion.setEnabled(prefs.getBoolean(PREF_ANIMATIONS_ENABLED, true));
         lightTheme = "light".equals(prefs.getString("theme", "dark"));
         purple = accentForKey(accentKey);
         purple2 = mixColor(purple, Color.BLACK, .22f);
@@ -2026,7 +2395,7 @@ public class MainActivity extends Activity {
         return Math.max(dp(6), Math.round(radius * factor));
     }
     private Drawable ripple(Drawable background) {
-        return new RippleDrawable(ColorStateList.valueOf(adjustAlpha(purple, .16f)), background, null);
+        return new RippleDrawable(ColorStateList.valueOf(adjustAlpha(appearanceChoiceBorderColor(), .16f)), background, null);
     }
     private View uiIconButton(String icon, String label, Runnable action) {
         FrameLayout button = new FrameLayout(this);
@@ -2040,6 +2409,90 @@ public class MainActivity extends Activity {
         button.setOnClickListener(v -> { if (action != null) action.run(); });
         return button;
     }
+
+    private void updateReconnectButton() {
+        if (reconnectButton == null) return;
+        boolean show = habbodexAvailabilityKnown && !habbodexAvailable;
+        boolean checking = habbodexAvailabilityProbe != null;
+        reconnectButton.setVisibility(show ? View.VISIBLE : View.GONE);
+        reconnectButton.setEnabled(debugHabbodexEnabled);
+        reconnectButton.setContentDescription(t(checking
+                ? R.string.reconnecting_additional_data : R.string.reconnect_additional_data));
+        if (show && checking && appInForeground && animationsEnabled()) {
+            if (reconnectAnimator == null) {
+                reconnectAnimator = ObjectAnimator.ofFloat(reconnectIcon, View.ROTATION, 0f, 360f);
+                reconnectAnimator.setDuration(800);
+                reconnectAnimator.setInterpolator(new android.view.animation.LinearInterpolator());
+                reconnectAnimator.setRepeatCount(ValueAnimator.INFINITE);
+                reconnectAnimator.start();
+            }
+        } else {
+            stopReconnectAnimation();
+        }
+        if (!show) dismissReconnectNotice();
+        else if (!reconnectNoticeShown && openingLoad == null && appInForeground) {
+            androidx.core.view.OneShotPreDrawListener.add(reconnectButton, this::maybeShowReconnectNotice);
+        }
+    }
+
+    private void stopReconnectAnimation() {
+        if (reconnectAnimator != null) {
+            reconnectAnimator.cancel();
+            reconnectAnimator = null;
+        }
+        if (reconnectIcon != null) reconnectIcon.setRotation(0f);
+    }
+
+    private boolean animationsEnabled() {
+        return motion.enabled();
+    }
+
+    private ProgressBar loadingSpinner(int style) {
+        ProgressBar spinner = new ProgressBar(this, null, style);
+        loadingIndicators.put(spinner, style);
+        if (!animationsEnabled()) spinner.setIndeterminateDrawable(getDrawable(R.drawable.static_loading_indicator));
+        return spinner;
+    }
+
+    private void refreshLoadingIndicators() {
+        boolean animated = animationsEnabled();
+        for (Map.Entry<ProgressBar, Integer> indicator : loadingIndicators.entrySet()) {
+            ProgressBar spinner = indicator.getKey();
+            if (spinner == null) continue;
+            Drawable foreground = animated
+                    ? new ProgressBar(this, null, indicator.getValue()).getIndeterminateDrawable()
+                    : getDrawable(R.drawable.static_loading_indicator);
+            spinner.setIndeterminateDrawable(foreground);
+        }
+    }
+
+    private void maybeShowReconnectNotice() {
+        if (reconnectNoticeShown || openingLoad != null || resumeSplash != null || !appInForeground || activityDestroyed
+                || reconnectButton == null || !reconnectButton.hasWindowFocus()
+                || reconnectButton.getVisibility() != View.VISIBLE
+                || !reconnectButton.getGlobalVisibleRect(new Rect())) return;
+        TextView message = text(t(R.string.additional_data_problem), 13, primaryTextColor(), false);
+        message.setPadding(dp(14), dp(10), dp(14), dp(10));
+        message.setBackground(round(dialogFillColor(), dp(14), dialogStrokeColor(), 1));
+        int width = Math.min(dp(290), screen.getWidth() - 2 * dp(contentPadding()));
+        if (width <= 0) return;
+        PopupWindow popup = new PopupWindow(message, width, ViewGroup.LayoutParams.WRAP_CONTENT, false);
+        popup.setTouchable(false);
+        popup.setElevation(dp(4));
+        popup.showAsDropDown(reconnectButton, dp(112), dp(6), Gravity.RIGHT);
+        reconnectNotice = popup;
+        reconnectNoticeShown = true;
+        reconnectButton.announceForAccessibility(message.getText());
+        uiHandler.postDelayed(hideReconnectNotice, 6500L);
+    }
+
+    private void dismissReconnectNotice() {
+        uiHandler.removeCallbacks(hideReconnectNotice);
+        if (reconnectNotice == null) return;
+        reconnectNotice.dismiss();
+        reconnectNotice = null;
+    }
+
     private ImageView appLogo() {
         ImageView logo = new ImageView(this);
         logo.setImageResource(R.drawable.toxic_top_logo);
@@ -2047,20 +2500,12 @@ public class MainActivity extends Activity {
         logo.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
         return logo;
     }
-    private View brandMark(int size) {
-        FrameLayout mark = new FrameLayout(this);
-        mark.setBackground(round(mixColor(subtleSurfaceColor(), purple, lightTheme ? .10f : .18f),
-                dp(Math.round(size * .28f)), Color.TRANSPARENT, 0));
-        TextView letter = text("T", Math.round(size * .52f), accentTextColor(), true);
-        letter.setGravity(Gravity.CENTER);
-        letter.setIncludeFontPadding(false);
-        mark.addView(letter, new FrameLayout.LayoutParams(-1, -1));
-        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        return mark;
-    }
     private void showFullScreenDialog(Dialog dialog, FrameLayout content) {
+        showFullScreenDialog(dialog, content, null);
+    }
+
+    private void showFullScreenDialog(Dialog dialog, FrameLayout content, View detailContent) {
         dialog.setContentView(content);
-        if (!dialog.isShowing()) showTrackedDialog(dialog);
         Window window = dialog.getWindow();
         if (window != null) {
             window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
@@ -2068,13 +2513,16 @@ public class MainActivity extends Activity {
             window.setWindowAnimations(0);
             applySafeAreaInsets(window, content);
         }
+        if (dialog.isShowing()) return;
+        if (detailContent != null) showProfileDetailDialog(dialog, detailContent);
+        else showTrackedDialog(dialog);
     }
     private void showProfileSearchDialog() {
         if (activityDestroyed) return;
         if (profileSearchDialog != null && profileSearchDialog.isShowing()) return;
         if (profileSearchDialog != null) cleanProfileSearchDialog(profileSearchDialog);
         setSearchTextProgrammatically("");
-        final Dialog dialog = new Dialog(this);
+        final Dialog dialog = new Dialog(this, R.style.AppTheme);
         profileSearchDialog = dialog;
         final EditText input = searchInput;
         FrameLayout full = new FrameLayout(this);
@@ -2145,10 +2593,7 @@ public class MainActivity extends Activity {
         if (profileSearchDialog != dialog) return;
         clearSearchFocus();
         suggestionRequestId++;
-        if (suggestionDebounceTask != null) {
-            uiHandler.removeCallbacks(suggestionDebounceTask);
-            suggestionDebounceTask = null;
-        }
+        cancelSuggestionWork();
         suppressSuggestions = true;
         setSuggestionsVisible(false);
         profileSearchDialog = null;
@@ -2215,7 +2660,7 @@ public class MainActivity extends Activity {
         carousel.addView(sponsorsCarouselRow, new HorizontalScrollView.LayoutParams(-2, -1));
         sponsorsCarouselHost.addView(carousel, new FrameLayout.LayoutParams(-1, -1));
 
-        sponsorsLoadingIndicator = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+        sponsorsLoadingIndicator = loadingSpinner(android.R.attr.progressBarStyleSmall);
         sponsorsLoadingIndicator.setIndeterminate(true);
         if (Build.VERSION.SDK_INT >= 21) {
             sponsorsLoadingIndicator.setIndeterminateTintList(ColorStateList.valueOf(purple));
@@ -2303,6 +2748,7 @@ public class MainActivity extends Activity {
                     }
                     sponsorsCacheJson = finalSponsors.toString();
                     renderSponsors(finalSponsors);
+                    finishOpeningStep(OpeningLoad.Step.SUPPORTERS);
                 });
             } catch(Exception error) {
                 runOnUiThread(() -> {
@@ -2316,6 +2762,7 @@ public class MainActivity extends Activity {
                             sponsorsCarouselRow != null && sponsorsCarouselRow.getChildCount() > 0
                     );
                     settleSponsorsCarouselPosition(requestedScrollX, null);
+                    finishOpeningStep(OpeningLoad.Step.SUPPORTERS);
                 });
             } finally {
                 sponsorsLoading = false;
@@ -2425,7 +2872,6 @@ public class MainActivity extends Activity {
         name.setSingleLine(true);
         name.setEllipsize(TextUtils.TruncateAt.END);
         name.setGravity(Gravity.CENTER);
-        name.setIncludeFontPadding(false);
         name.setTextColor(lightTheme ? Color.rgb(39, 31, 47) : Color.WHITE);
         item.addView(name, new LinearLayout.LayoutParams(dp(86), dp(23)));
 
@@ -2524,8 +2970,7 @@ public class MainActivity extends Activity {
         wrap.addView(terms, lp(-1, -2, 0, 0, 0, 14));
 
         TextView subscribe = dialogButton(t(R.string.supporter_subscribe));
-        subscribe.setTextColor(Color.WHITE);
-        subscribe.setBackground(grad(dp(15), purple2, purple));
+        subscribe.setBackground(accentButtonBackground(dp(15)));
         wrap.addView(subscribe, lp(-1, dp(50), 0, 0, 0, 8));
         subscribe.setOnClickListener(v -> {
             dialog.dismiss();
@@ -2556,8 +3001,7 @@ public class MainActivity extends Activity {
         wrap.addView(body, lp(-1, -2, 0, 0, 0, 14));
 
         TextView choose = dialogButton(t(R.string.supporter_choose_profile));
-        choose.setTextColor(Color.WHITE);
-        choose.setBackground(grad(dp(15), purple2, purple));
+        choose.setBackground(accentButtonBackground(dp(15)));
         wrap.addView(choose, lp(-1, dp(50), 0, 0, 0, 8));
         choose.setOnClickListener(v -> {
             dialog.dismiss();
@@ -2659,8 +3103,7 @@ public class MainActivity extends Activity {
         wrap.addView(cooldown, lp(-1, -2, 0, 0, 0, 10));
 
         TextView save = dialogButton(t(R.string.supporter_save_profile));
-        save.setTextColor(Color.WHITE);
-        save.setBackground(grad(dp(15), purple2, purple));
+        save.setBackground(accentButtonBackground(dp(15)));
         save.setEnabled(wait <= 0L);
         save.setAlpha(wait > 0L ? 0.5f : 1f);
         wrap.addView(save, lp(-1, dp(50), 0, 0, 0, 8));
@@ -2703,7 +3146,7 @@ public class MainActivity extends Activity {
         button.setPadding(dp(12), dp(9), dp(12), dp(9));
         button.setImageDrawable(new HotelFlagDrawable(hotel));
         button.setBackground(hotel.equals(selectedHotel[0])
-                ? grad(dp(12), purple2, purple)
+                ? accentButtonBackground(dp(12))
                 : round(lightTheme ? Color.rgb(248,248,250) : Color.argb(18,255,255,255), dp(12), dialogStrokeColor(), 1));
         LinearLayout.LayoutParams params = new LinearLayout.LayoutParams(0, dp(42), 1);
         if (position > 0) params.leftMargin = dp(6);
@@ -3197,18 +3640,12 @@ public class MainActivity extends Activity {
             supporterTutorialAutoPositioned = false;
             return;
         }
-        if (tutorialOverlayView != null || sponsorsSubscribeButton == null || sponsorsSubscribeButton.getWindowToken() == null) {
+        if (screen == null || !canShowMainTutorial() || sponsorsSubscribeButton == null
+                || !sponsorsSubscribeButton.isAttachedToWindow()) {
             scheduleSupporterTutorialCheck(450L);
             return;
         }
-        Rect visibleTarget = new Rect();
-        boolean mostlyVisible = sponsorsSubscribeButton.getGlobalVisibleRect(visibleTarget)
-                && visibleTarget.width() >= sponsorsSubscribeButton.getWidth() * .72f
-                && visibleTarget.height() >= sponsorsSubscribeButton.getHeight() * .72f;
-        if (!mostlyVisible && mainScroll != null && sponsorsSection != null) {
-            // Faz no máximo um reposicionamento automático. O ciclo anterior
-            // repetia smoothScrollTo enquanto o carrossel era reconstruído e
-            // disputava o gesto de rolagem do usuário.
+        if (!TutorialSpotlight.isTargetVisible(screen, sponsorsSubscribeButton)) {
             if (mainScrollUserTouching) {
                 scheduleSupporterTutorialCheck(700L);
                 return;
@@ -3219,75 +3656,21 @@ public class MainActivity extends Activity {
             }
             supporterTutorialAutoPositioned = true;
             settleSponsorsCarouselPosition(Integer.MAX_VALUE, () -> {
-                if (!mainScrollUserTouching && sponsorsSection != null) {
-                    scrollMainToView(sponsorsSection, dp(76));
-                }
+                if (!mainScrollUserTouching && sponsorsSection != null) scrollMainToView(sponsorsSection, dp(76));
                 scheduleSupporterTutorialCheck(650L);
             });
             return;
         }
         cancelSupporterTutorialRetry();
-        cancelTutorialPulseAnimation();
-        FrameLayout overlay = new FrameLayout(this);
-        overlay.setClickable(true);
-        overlay.setFocusable(true);
-        tutorialOverlayView = overlay;
-        ProfileTutorialOverlayDrawable drawable = new ProfileTutorialOverlayDrawable(
-                overlay,
-                sponsorsSubscribeButton,
-                8,
-                0
-        );
-        overlay.setBackground(drawable);
-
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setGravity(Gravity.CENTER);
-        card.setPadding(dp(18), dp(16), dp(18), dp(16));
-        card.setBackground(new TutorialCardDrawable(0));
-        FrameLayout.LayoutParams cardParams = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        cardParams.leftMargin = dp(22);
-        cardParams.rightMargin = dp(22);
-        cardParams.bottomMargin = dp(92);
-        overlay.addView(card, cardParams);
-
-        TextView title = habboText(t(R.string.supporter_tutorial_title), 20, true);
-        title.setGravity(Gravity.CENTER);
-        card.addView(title, lp(-1, -2, 0, 0, 0, 8));
-        TextView body = text(t(R.string.supporter_tutorial_body), 14, Color.argb(225,255,255,255), false);
-        body.setGravity(Gravity.CENTER);
-        body.setLineSpacing(dp(3), 1f);
-        card.addView(body, lp(-1, -2, 0, 0, 0, 12));
-        TextView choose = dialogButton(t(R.string.supporter_choose_now));
-        choose.setTextColor(Color.WHITE);
-        choose.setBackground(grad(dp(14), purple2, purple));
-        card.addView(choose, lp(-1, dp(48), 0, 0, 0, 0));
-
-        Runnable finish = () -> {
-            cancelSupporterTutorialRetry();
+        showTutorialCard(screen, sponsorsSubscribeButton, R.string.supporter_tutorial_title,
+                R.string.supporter_tutorial_body, R.string.supporter_choose_now, () -> {
             supporterTutorialAutoPositioned = false;
-            cancelTutorialPulseAnimation();
-            detachViewFromParent(overlay);
-            if (tutorialOverlayView == overlay) tutorialOverlayView = null;
             preferences.edit()
                     .putBoolean(PREF_SUPPORTER_TUTORIAL_PENDING, false)
                     .putInt(PREF_SUPPORTER_TUTORIAL_VERSION, CURRENT_SUPPORTER_TUTORIAL_VERSION)
                     .apply();
             showSponsorProfileDialog();
-        };
-        choose.setOnClickListener(v -> finish.run());
-        screen.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
-
-        ValueAnimator pulse = ValueAnimator.ofFloat(0f, 1f);
-        tutorialPulseAnimator = pulse;
-        pulse.setDuration(1150L);
-        pulse.setRepeatCount(ValueAnimator.INFINITE);
-        pulse.setRepeatMode(ValueAnimator.REVERSE);
-        pulse.addUpdateListener(animation -> {
-            drawable.setPulse((Float)animation.getAnimatedValue());
-            overlay.invalidate();
-        });
-        pulse.start();
+        }, null, null);
     }
 
     private void scheduleSupporterTutorialCheck(long delayMs) {
@@ -3306,175 +3689,300 @@ public class MainActivity extends Activity {
         supporterTutorialRetryRunnable = null;
     }
 
-    private void showOpeningSplashOverlay() {
-        if (screen == null) return;
-        openingSplashShownThisSession = true;
-        final FrameLayout host = screen;
-        final FrameLayout splash = new FrameLayout(this);
-        splash.setBackground(makeBg());
-        splash.setClickable(true);
-        LinearLayout center = new LinearLayout(this);
-        center.setOrientation(LinearLayout.VERTICAL);
-        center.setGravity(Gravity.CENTER);
-        center.addView(appLogo(),new LinearLayout.LayoutParams(dp(260),dp(128)));
-        splash.addView(center,new FrameLayout.LayoutParams(-1,-2,Gravity.CENTER));
-        host.addView(splash,new FrameLayout.LayoutParams(-1,-1));
-        uiHandler.postDelayed(() -> {
-            if (screen != host || activityDestroyed) return;
-            splash.animate().alpha(0).setDuration(180).withEndAction(() -> {
-                host.removeView(splash);
-                bindBottomNavigationAutoHide(mainScroll,addBottomNavigation(host,0,null));
-            }).start();
-        },450L);
+    private final class LogoLoadingView extends FrameLayout {
+        private final OpeningProgressView progress;
+
+        LogoLoadingView() {
+            super(MainActivity.this);
+            setBackground(makeBg());
+            setClickable(true);
+            LinearLayout center = new LinearLayout(MainActivity.this);
+            center.setOrientation(LinearLayout.VERTICAL);
+            center.setGravity(Gravity.CENTER);
+            center.addView(appLogo(), new LinearLayout.LayoutParams(dp(216), dp(78)));
+            progress = new OpeningProgressView(MainActivity.this, lightTheme, MainActivity.this::animationsEnabled);
+            progress.setContentDescription(t(R.string.app_starting));
+            center.addView(progress, lp(dp(188), dp(7), 0, 20, 0, 0));
+            addView(center, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
+        }
+
+        void setProgress(int percent) { progress.setProgress(percent); }
     }
 
+    private void finishOpeningStep(OpeningLoad.Step step) {
+        if (openingLoad == null || activityDestroyed) return;
+        openingLoad.finish(step);
+        openingSplash.setProgress(openingLoad.percent());
+        releaseOpeningIfReady();
+    }
+
+    private void reachOpeningDeadline() {
+        if (openingLoad == null || activityDestroyed) return;
+        openingLoad.reachDeadline();
+        releaseOpeningIfReady();
+    }
+
+    private void releaseOpeningIfReady() {
+        if (!openingLoad.canOpenHome() || openingReleasing || isFinishing()) return;
+        openingReleasing = true;
+        uiHandler.removeCallbacks(openingTimeout);
+        if (!animationsEnabled()) {
+            finishOpeningTransition();
+            return;
+        }
+        long delay = openingLoad.percent() == 100 ? 180L : 0L;
+        if (startScreenVisible && pendingProfileRestore == null
+                && FavoriteNotifications.profileFromIntent(getIntent()) == null) {
+            animateHomeEntry(delay);
+        }
+        openingSplash.animate().setStartDelay(delay).alpha(0f).setDuration(150L)
+                .withEndAction(this::finishOpeningTransition).start();
+    }
+
+    private void finishOpeningTransition() {
+        if (activityDestroyed || isFinishing()) return;
+        detachViewFromParent(openingSplash);
+        openingHost = null;
+        openingSplash = null;
+        openingLoad = null;
+        screen.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+        handleFavoriteProfileIntent(getIntent());
+        if (appInForeground) {
+            maybeShowReconnectNotice();
+            if (accessGateReason != AccessGateReason.NONE) showAccessGate(accessGateReason);
+            resumeHomeInteractions();
+        }
+    }
+
+    private void animateHomeEntry(long delay) {
+        if (!animationsEnabled()) return;
+        View[] sections = {homeHeader, resultWrap.getChildAt(0), sponsorsSection, homePhotosHost,
+                mainBottomNavigation};
+        for (View section : sections) {
+            if (section == null || section.getVisibility() != View.VISIBLE) continue;
+            section.setAlpha(0f);
+            ObjectAnimator reveal;
+            if (section == mainBottomNavigation) {
+                reveal = ObjectAnimator.ofFloat(section, View.ALPHA, 0f, 1f);
+            } else {
+                float offset = dp(10);
+                section.setTranslationY(offset);
+                reveal = ObjectAnimator.ofPropertyValuesHolder(section,
+                        PropertyValuesHolder.ofFloat(View.ALPHA, 0f, 1f),
+                        PropertyValuesHolder.ofFloat(View.TRANSLATION_Y, offset, 0f));
+            }
+            reveal.setStartDelay(delay);
+            reveal.setDuration(260L);
+            reveal.setInterpolator(new android.view.animation.DecelerateInterpolator());
+            reveal.start();
+            delay += 48L;
+        }
+    }
 
     private void maybeShowFirstRunTutorial() {
-        if (getSharedPreferences(PREFS, MODE_PRIVATE).getInt(PREF_TUTORIAL_VERSION, 0) >= CURRENT_TUTORIAL_VERSION
+        if (tutorialSeen(PREF_TUTORIAL_VERSION, CURRENT_TUTORIAL_VERSION)
                 || tutorialScheduled || activityDestroyed) return;
         tutorialScheduled = true;
-        final int generation = tutorialGeneration;
+        int generation = tutorialGeneration;
         uiHandler.postDelayed(() -> {
             if (generation != tutorialGeneration || activityDestroyed) return;
             tutorialScheduled = false;
-            if (pendingProfileRestore == null && !isProfileLoading() && profileSearchDialog == null && appInForeground
-                    && !hasVisibleAppDialog()) showTutorialOverlay(0);
-        }, 900L);
+            if (pendingProfileRestore == null && !isProfileLoading() && !mainScrollUserTouching) {
+                showTutorialOverlay(mainTutorialStep);
+            }
+        }, 420L);
     }
 
-    private int tutorialAccentColor(int step) { return accentTextColor(); }
-
-    private int tutorialAccentSecondaryColor(int step) { return purple2; }
-
-    private void cancelTutorialPulseAnimation() {
-        if (tutorialPulseAnimator != null) {
-            try { tutorialPulseAnimator.cancel(); } catch (Exception ignored) {}
-            tutorialPulseAnimator = null;
-        }
+    private boolean canShowMainTutorial() {
+        return startupComplete && openingLoad == null && resumeSplash == null && appInForeground && !activityDestroyed
+                && screen != null && screen.hasWindowFocus()
+                && tutorialOverlayView == null && accessGateReason == AccessGateReason.NONE;
     }
 
-    private boolean hasVisibleAppDialog() {
-        View focused = getWindow().getDecorView();
-        return focused != null && !focused.hasWindowFocus();
+    private boolean tutorialSeen(String preference, int version) {
+        return getSharedPreferences(PREFS, MODE_PRIVATE).getInt(preference, 0) >= version;
     }
 
-    private void showTutorialOverlay(final int step) {
-        if (screen == null || activityDestroyed) return;
-        final int safeStep = Math.max(0, Math.min(3, step));
-        final View target = safeStep == 0 ? mainTutorialSearchTarget
-                : safeStep == 1 ? mainTutorialVisualsTarget
-                : safeStep == 2 ? mainTutorialFavoritesTarget : mainTutorialSettingsTarget;
-        if (target == null || target.getParent() == null || target.getWidth() <= 0 || target.getHeight() <= 0) {
-            final int generation = tutorialGeneration;
-            uiHandler.postDelayed(() -> {
-                if (generation == tutorialGeneration && !activityDestroyed) showTutorialOverlay(safeStep);
-            }, 100L);
-            return;
-        }
-        cancelTutorialPulseAnimation();
-        if (tutorialOverlayView != null) detachViewFromParent(tutorialOverlayView);
-        FrameLayout overlay = new FrameLayout(this);
-        tutorialOverlayView = overlay;
-        overlay.setElevation(dp(24));
-        overlay.setClickable(true);
-        overlay.setFocusable(true);
-        overlay.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
-        TutorialOverlayDrawable scrim = new TutorialOverlayDrawable(overlay,target,6,safeStep);
-        overlay.setBackground(scrim);
-        LinearLayout card = neutralCard(dp(24));
-        card.setPadding(dp(22),dp(22),dp(22),dp(20));
-        LinearLayout top = new LinearLayout(this);
-        top.setGravity(Gravity.CENTER_VERTICAL);
-        TextView stepLabel = text((safeStep + 1) + " / 4",12,accentTextColor(),true);
-        top.addView(stepLabel,new LinearLayout.LayoutParams(0,-2,1));
-        TextView skip = text(t(R.string.tutorial_skip),13,themeMutedColor(),true);
-        skip.setGravity(Gravity.CENTER);
-        top.addView(skip,new LinearLayout.LayoutParams(-2,dp(48)));
-        card.addView(top);
-        int[] titles = {R.string.tutorial_search_title,R.string.tutorial_visuals_title,R.string.tutorial_favorites_title,R.string.tutorial_settings_title};
-        int[] bodies = {R.string.tutorial_search_body,R.string.tutorial_visuals_body,R.string.tutorial_favorites_body,R.string.tutorial_settings_body};
-        TextView title = text(t(titles[safeStep]),23,primaryTextColor(),true);
-        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
-        card.addView(title,lp(-1,-2,0,6,0,10));
-        TextView body = text(t(bodies[safeStep]),14,themeMutedColor(),false);
-        body.setLineSpacing(dp(4),1);
-        card.addView(body,lp(-1,-2,0,0,0,20));
-        LinearLayout footer = new LinearLayout(this);
-        footer.setGravity(Gravity.CENTER_VERTICAL);
-        TextView back = text(t(R.string.back),13,themeMutedColor(),true);
-        back.setGravity(Gravity.CENTER);
-        back.setVisibility(safeStep == 0 ? View.INVISIBLE : View.VISIBLE);
-        footer.addView(back,new LinearLayout.LayoutParams(0,dp(48),1));
-        TextView next = text(t(safeStep == 3 ? R.string.tutorial_finish : R.string.tutorial_next),14,Color.WHITE,true);
-        next.setTextColor(accentOnColor());
-        next.setGravity(Gravity.CENTER);
-        next.setPadding(dp(20),0,dp(20),0);
-        next.setBackground(ripple(grad(dp(14),purple2,purple)));
-        footer.addView(next,new LinearLayout.LayoutParams(0,dp(48),1));
-        card.addView(footer);
-        ScrollView cardScroll = new ScrollView(this);
-        cardScroll.setVerticalScrollBarEnabled(false);
-        cardScroll.addView(card);
-        int availableHeight = Math.max(dp(140),screen.getHeight() - dp(170));
-        card.measure(View.MeasureSpec.makeMeasureSpec(Math.min(screen.getWidth()-dp(40),dp(480)),View.MeasureSpec.EXACTLY),
-                View.MeasureSpec.makeMeasureSpec(0,View.MeasureSpec.UNSPECIFIED));
-        int height = Math.min(card.getMeasuredHeight(),availableHeight);
-        FrameLayout.LayoutParams params = new FrameLayout.LayoutParams(Math.min(screen.getWidth()-dp(40),dp(480)),height,
-                (safeStep == 0 ? Gravity.BOTTOM : Gravity.TOP) | Gravity.CENTER_HORIZONTAL);
-        params.topMargin = safeStep == 0 ? 0 : dp(24);
-        params.bottomMargin = safeStep == 0 ? dp(104) : 0;
-        overlay.addView(cardScroll,params);
+    private void markTutorialSeen(String preference, int version) {
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putInt(preference, version).apply();
+    }
+
+    private void showTutorialOverlay(int step) {
+        if (!canShowMainTutorial()) return;
+        View[] targets = {mainTutorialSearchTarget, mainTutorialVisualsTarget,
+                mainTutorialFavoritesTarget, mainTutorialSettingsTarget};
+        int[] titles = {R.string.tutorial_search_title, R.string.tutorial_visuals_title,
+                R.string.tutorial_favorites_title, R.string.tutorial_settings_title};
+        int[] bodies = {R.string.tutorial_search_body, R.string.tutorial_visuals_body,
+                R.string.tutorial_favorites_body, R.string.tutorial_settings_body};
+        if (step > 0 && revealMainNavigationForTutorial != null) revealMainNavigationForTutorial.run();
+        boolean last = step == targets.length - 1;
         Runnable finish = () -> {
-            cancelTutorialPulseAnimation();
-            detachViewFromParent(overlay);
-            tutorialOverlayView = null;
-            getSharedPreferences(PREFS,MODE_PRIVATE).edit().putInt(PREF_TUTORIAL_VERSION,CURRENT_TUTORIAL_VERSION).apply();
+            mainTutorialStep = 0;
+            markTutorialSeen(PREF_TUTORIAL_VERSION, CURRENT_TUTORIAL_VERSION);
+            scheduleProfileTutorialCheck();
         };
-        skip.setOnClickListener(v -> finish.run());
-        back.setOnClickListener(v -> showTutorialOverlay(safeStep-1));
-        next.setOnClickListener(v -> {
-            if (safeStep == 3) finish.run(); else showTutorialOverlay(safeStep+1);
+        Runnable advance = last ? finish : () -> {
+            mainTutorialStep = step + 1;
+            showTutorialOverlay(mainTutorialStep);
+        };
+        Runnable back = step == 0 ? null : () -> {
+            mainTutorialStep = step - 1;
+            showTutorialOverlay(mainTutorialStep);
+        };
+        showTutorialCard(screen, targets[step], titles[step], bodies[step],
+                last ? R.string.tutorial_finish : R.string.tutorial_next, advance, back, finish);
+    }
+
+    private boolean showTutorialCard(FrameLayout host, View target, int titleRes, int bodyRes, int actionRes,
+                                     Runnable onAdvance, Runnable onBack, Runnable onSkip) {
+        if (tutorialOverlayView != null || !TutorialSpotlight.isTargetVisible(host, target)) return false;
+        LinearLayout card = neutralCard(dp(18));
+        card.setPadding(dp(16), dp(14), dp(16), dp(12));
+        TextView title = text(t(titleRes), 18, primaryTextColor(), true);
+        if (Build.VERSION.SDK_INT >= 28) title.setAccessibilityHeading(true);
+        card.addView(title, lp(-1, -2, 0, 0, 0, 5));
+
+        TextView body = text(t(bodyRes), 14, themeMutedColor(), false);
+        body.setLineSpacing(dp(2), 1f);
+        body.setIncludeFontPadding(true);
+        card.addView(body, lp(-1, -2, 0, 0, 0, 9));
+
+        LinearLayout actions = new LinearLayout(this);
+        actions.setGravity(Gravity.END | Gravity.CENTER_VERTICAL);
+        card.addView(actions, lp(-1, -2, 0, 0, 0, 0));
+        TutorialSpotlight overlay = new TutorialSpotlight(this, target, card, accentTextColor(), this::dismissTutorialOverlay);
+        if (onBack != null) addTutorialAction(actions, overlay, R.string.back, onBack, false);
+        if (onSkip != null) addTutorialAction(actions, overlay, R.string.tutorial_skip, onSkip, false);
+        TextView next = addTutorialAction(actions, overlay, actionRes, onAdvance, true);
+        View.OnClickListener advance = v -> next.performClick();
+        overlay.setOnClickListener(advance);
+        card.setOnClickListener(advance);
+        ViewCompat.setAccessibilityPaneTitle(overlay, t(titleRes));
+        tutorialOverlayView = overlay;
+        host.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
+        overlay.requestFocus();
+        if (animationsEnabled()) {
+            overlay.setAlpha(0f);
+            overlay.animate().alpha(1f).setDuration(140L).start();
+        }
+        return true;
+    }
+
+    private TextView addTutorialAction(LinearLayout actions, TutorialSpotlight overlay, int label,
+                                       Runnable callback, boolean primary) {
+        TextView button = text(t(label), 13, primary ? primaryTextColor() : themeMutedColor(), true);
+        button.setGravity(Gravity.CENTER);
+        button.setPadding(dp(6), dp(6), dp(6), dp(6));
+        button.setMinHeight(dp(44));
+        if (primary && actions.getChildCount() == 0) button.setMinWidth(dp(84));
+        button.setFocusable(true);
+        Drawable background = primary ? accentButtonBackground(dp(12))
+                : round(Color.TRANSPARENT, dp(12), Color.TRANSPARENT, 0);
+        button.setBackground(ripple(background));
+        LinearLayout.LayoutParams params = actions.getChildCount() == 0 && primary
+                ? new LinearLayout.LayoutParams(-2, -2) : new LinearLayout.LayoutParams(0, -2, primary ? 1.35f : 1f);
+        params.leftMargin = actions.getChildCount() == 0 ? 0 : dp(4);
+        actions.addView(button, params);
+        button.setOnClickListener(v -> {
+            if (tutorialOverlayView != overlay) return;
+            dismissTutorialOverlay(overlay);
+            callback.run();
         });
-        screen.addView(overlay,new FrameLayout.LayoutParams(-1,-1));
-        overlay.bringToFront();
-        overlay.setAlpha(0);
-        overlay.animate().alpha(1).setDuration(180).start();
-        cardScroll.setTranslationY(dp(safeStep == 0 ? 12 : -12));
-        cardScroll.animate().translationY(0).setDuration(220).start();
-        ValueAnimator animator = ValueAnimator.ofFloat(0,1);
-        tutorialPulseAnimator = animator;
-        animator.setDuration(1400);
-        animator.setRepeatCount(ValueAnimator.INFINITE);
-        animator.setRepeatMode(ValueAnimator.REVERSE);
-        animator.addUpdateListener(value -> { scrim.setPulse((float)value.getAnimatedValue()); overlay.invalidate(); });
-        animator.start();
-        next.requestFocus();
+        return button;
+    }
+
+    private void dismissTutorialOverlay(TutorialSpotlight overlay) {
+        if (overlay == null || overlay != tutorialOverlayView) return;
+        tutorialOverlayView = null;
+        overlay.animate().cancel();
+        detachViewFromParent(overlay);
+    }
+
+    private void scheduleProfileTutorialCheck() {
+        if (!appInForeground || activityDestroyed || activeRenderedProfile == null) return;
+        uiHandler.removeCallbacks(profileTutorialCheck);
+        uiHandler.postDelayed(profileTutorialCheck, 500L);
     }
 
     private void maybeShowProfileFeaturesTutorial() {
-        if (screen == null || mainScroll == null) return;
-        if (getSharedPreferences(PREFS,MODE_PRIVATE).getInt(PREF_TUTORIAL_VERSION,0) < CURRENT_TUTORIAL_VERSION) {
+        if (!canShowMainTutorial() || activeRenderedProfile == null || searchInProgress || profileSectionsInProgress
+                || mainScrollUserTouching || startScreenVisible || profilePagePositionScheduled(mainScroll)) return;
+        if (!tutorialSeen(PREF_TUTORIAL_VERSION, CURRENT_TUTORIAL_VERSION)) {
             maybeShowFirstRunTutorial();
             return;
         }
-        // The four-part profile tutorial starts only after the initial profile
-        // synchronization has fully finished, never on the first fast render.
-        if (searchInProgress || profileSectionsInProgress) return;
-        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        boolean needsAvatarTutorial = sp.getInt(PREF_PROFILE_FEATURES_TUTORIAL_VERSION, 0) < CURRENT_PROFILE_FEATURES_TUTORIAL_VERSION;
-        boolean needsFriendTutorial = sp.getInt(PREF_FRIEND_CARD_TUTORIAL_VERSION, 0) < CURRENT_PROFILE_FEATURES_TUTORIAL_VERSION;
-        if (!needsAvatarTutorial && (!needsFriendTutorial || profileFriendTutorialTarget == null)) return;
-        if (profileFeatureTutorialRunning) return;
-        if (tutorialOverlayView != null) {
-            uiHandler.postDelayed(this::maybeShowProfileFeaturesTutorial, 450L);
-            return;
-        }
+        if (showProfileAvatarTutorial()) return;
+        if (lastProfileHintScrollY >= 0 && Math.abs(mainScroll.getScrollY() - lastProfileHintScrollY) < dp(56)) return;
+        if (!tutorialSeen(PREF_PHOTO_TUTORIAL_VERSION, 1)
+                && showVisibleProfileHint(firstVisibleProfileItem(profilePhotoTutorialRow), PREF_PHOTO_TUTORIAL_VERSION, 1,
+                R.string.profile_tutorial_photo_title, R.string.profile_tutorial_photo_body)) return;
+        if (showVisibleProfileHint(firstVisibleProfileBadge(), PREF_BADGE_TUTORIAL_VERSION, 1,
+                R.string.profile_tutorial_badge_title, R.string.profile_tutorial_badge_body)) return;
+        showVisibleProfileHint(profileFriendTutorialTarget, PREF_FRIEND_CARD_TUTORIAL_VERSION,
+                CURRENT_PROFILE_FEATURES_TUTORIAL_VERSION, R.string.profile_tutorial_friend_title,
+                R.string.profile_tutorial_friend_body);
+    }
 
-        final int firstStep = needsAvatarTutorial ? 0 : 3;
-        final View firstTarget = firstStep == 3 ? profileFriendTutorialTarget : profileAvatarTutorialTarget;
-        if (firstTarget == null) return;
-        profileFeatureTutorialRunning = true;
-        scrollMainToTutorialTarget(firstTarget, () -> showProfileFeatureTutorial(firstStep));
+    private boolean showProfileAvatarTutorial() {
+        if (tutorialSeen(PREF_PROFILE_FEATURES_TUTORIAL_VERSION, CURRENT_PROFILE_FEATURES_TUTORIAL_VERSION)) return false;
+        int[] titles = {R.string.profile_tutorial_rotate_title, R.string.profile_tutorial_looks_title,
+                R.string.profile_tutorial_favorite_title};
+        int[] bodies = {R.string.profile_tutorial_rotate_body, R.string.profile_tutorial_looks_body,
+                R.string.profile_tutorial_favorite_body};
+        if (currentProfileFigure.isEmpty()) profileTutorialStep = titles.length - 1;
+        int step = profileTutorialStep;
+        boolean last = step == titles.length - 1;
+        View target = last ? profileFavoriteTutorialTarget : profileAvatarTutorialTarget;
+        if (!visibleProfileTarget(target)) return false;
+        return showTutorialCard(screen, target, titles[step], bodies[step],
+                last ? R.string.tutorial_finish : R.string.tutorial_next, () -> {
+            if (last) {
+                profileTutorialStep = 0;
+                markTutorialSeen(PREF_PROFILE_FEATURES_TUTORIAL_VERSION, CURRENT_PROFILE_FEATURES_TUTORIAL_VERSION);
+            } else {
+                profileTutorialStep = step + 1;
+                showProfileAvatarTutorial();
+            }
+        }, null, null);
+    }
+
+    private boolean showVisibleProfileHint(View target, String preference, int version, int title, int body) {
+        if (tutorialSeen(preference, version) || !visibleProfileTarget(target)) return false;
+        return showTutorialCard(screen, target, title, body, R.string.tutorial_finish, () -> {
+            lastProfileHintScrollY = mainScroll.getScrollY();
+            markTutorialSeen(preference, version);
+        }, null, null);
+    }
+
+    private View firstVisibleProfileBadge() {
+        if (tutorialSeen(PREF_BADGE_TUTORIAL_VERSION, 1)) return null;
+        View badge = firstVisibleProfileItem(profileSelectedBadgeTutorialRow);
+        if (badge != null) return badge;
+        for (ViewGroup row : profileGridBadgeTutorialRows) {
+            badge = firstVisibleProfileItem(row);
+            if (badge != null) return badge;
+        }
+        return null;
+    }
+
+    private View firstVisibleProfileItem(ViewGroup row) {
+        if (row == null || TutorialSpotlight.visibleBounds(screen, row) == null) return null;
+        for (int i = 0; i < row.getChildCount(); i++) {
+            View item = row.getChildAt(i);
+            if (item.isClickable() && visibleProfileTarget(item)) return item;
+        }
+        return null;
+    }
+
+    private boolean visibleProfileTarget(View target) {
+        return TutorialSpotlight.isTargetVisible(screen, target) && !tutorialTargetCoveredBy(screen, target, mainBottomNavigation);
+    }
+
+    private boolean tutorialTargetCoveredBy(View host, View target, View covering) {
+        Rect targetBounds = TutorialSpotlight.visibleBounds(host, target);
+        Rect coveringBounds = TutorialSpotlight.visibleBounds(host, covering);
+        return targetBounds != null && coveringBounds != null && Rect.intersects(targetBounds, coveringBounds);
     }
 
     private void scrollMainToView(View target, int topMargin) {
@@ -3485,355 +3993,24 @@ public class MainActivity extends Activity {
             target.getDrawingRect(rect);
             try {
                 mainScroll.offsetDescendantRectToMyCoords(target, rect);
-                mainScroll.smoothScrollTo(0, Math.max(0, rect.top - Math.max(0, topMargin)));
+                scrollMainTo(Math.max(0, rect.top - Math.max(0, topMargin)));
             } catch (Exception ignored) {}
         });
     }
 
-    private void scrollMainToTutorialTarget(View target, Runnable afterScroll) {
-        if (target == null || mainScroll == null) {
-            profileFeatureTutorialRunning = false;
-            return;
-        }
-        scrollMainToView(target, dp(82));
-        uiHandler.postDelayed(() -> {
-            if (target.getParent() == null) {
-                profileFeatureTutorialRunning = false;
-                return;
-            }
-            if (afterScroll != null) afterScroll.run();
-        }, 420L);
-    }
-
-    private RectF tutorialTargetBounds(View target, int paddingDp) {
-        return tutorialTargetBounds(screen, target, paddingDp);
-    }
-
-    private RectF tutorialTargetBounds(FrameLayout host, View target, int paddingDp) {
-        if (target == null || host == null) return null;
-        Rect hostVisible = new Rect();
-        Rect targetVisible = new Rect();
-        if (!host.getGlobalVisibleRect(hostVisible) || !target.getGlobalVisibleRect(targetVisible)) {
-            return null;
-        }
-        if (!targetVisible.intersect(hostVisible)) return null;
-        float pad = dp(paddingDp);
-        float left = targetVisible.left - hostVisible.left - pad;
-        float top = targetVisible.top - hostVisible.top - pad;
-        float right = targetVisible.right - hostVisible.left + pad;
-        float bottom = targetVisible.bottom - hostVisible.top + pad;
-        left = Math.max(dp(6), left);
-        top = Math.max(dp(6), top);
-        right = Math.min(host.getWidth() - dp(6), right);
-        bottom = Math.min(host.getHeight() - dp(6), bottom);
-        if (right <= left || bottom <= top) return null;
-        return new RectF(left, top, right, bottom);
-    }
-
-    private void showProfileFeatureTutorial(final int step) {
-        final int safeStep = Math.max(0, Math.min(3, step));
-        final View target = safeStep == 3
-                ? profileFriendTutorialTarget
-                : (safeStep == 2 ? profileFavoriteTutorialTarget : profileAvatarTutorialTarget);
-        if (target == null || target.getParent() == null || screen == null) {
-            profileFeatureTutorialRunning = false;
-            return;
-        }
-        RectF spotlight = tutorialTargetBounds(target, safeStep >= 2 ? 8 : 10);
-        if (spotlight == null) {
-            profileFeatureTutorialRunning = false;
-            return;
-        }
-
-        cancelTutorialPulseAnimation();
-        if (tutorialOverlayView != null) detachViewFromParent(tutorialOverlayView);
-
-        final FrameLayout overlay = new FrameLayout(this);
-        tutorialOverlayView = overlay;
-        if (Build.VERSION.SDK_INT >= 21) overlay.setElevation(dp(80));
-        overlay.setClickable(true);
-        overlay.setFocusable(true);
-        final ProfileTutorialOverlayDrawable overlayDrawable = new ProfileTutorialOverlayDrawable(
-                overlay,
-                target,
-                safeStep >= 2 ? 8 : 10,
-                safeStep
-        );
-        overlay.setBackground(overlayDrawable);
-
-        final LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(18), dp(18), dp(18), dp(16));
-        card.setBackground(new TutorialCardDrawable(safeStep));
-        card.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
-        if (Build.VERSION.SDK_INT >= 21) card.setElevation(dp(8));
-
-        int accent = tutorialAccentColor(safeStep);
-        TextView stepChip = text((safeStep + 1) + "  /  4", 10, accent, true);
-        stepChip.setGravity(Gravity.CENTER);
-        stepChip.setPadding(dp(10), 0, dp(10), 0);
-        stepChip.setBackground(round(
-                Color.argb(34, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                dp(999),
-                Color.argb(80, Color.red(accent), Color.green(accent), Color.blue(accent)),
-                1
-        ));
-        card.addView(stepChip, new LinearLayout.LayoutParams(-2, dp(24)));
-
-        int titleRes;
-        int bodyRes;
-        if (safeStep == 0) {
-            titleRes = R.string.profile_tutorial_rotate_title;
-            bodyRes = R.string.profile_tutorial_rotate_body;
-        } else if (safeStep == 1) {
-            titleRes = R.string.profile_tutorial_looks_title;
-            bodyRes = R.string.profile_tutorial_looks_body;
-        } else if (safeStep == 2) {
-            titleRes = R.string.profile_tutorial_favorite_title;
-            bodyRes = R.string.profile_tutorial_favorite_body;
-        } else {
-            titleRes = R.string.profile_tutorial_friend_title;
-            bodyRes = R.string.profile_tutorial_friend_body;
-        }
-
-        TextView title = habboText(t(titleRes), 21, true);
-        title.setTextColor(primaryTextColor());
-        title.setMaxLines(2);
-        LinearLayout.LayoutParams titleLp = new LinearLayout.LayoutParams(-1, -2);
-        titleLp.topMargin = dp(6);
-        card.addView(title, titleLp);
-
-        TextView body = text(t(bodyRes), 14, themeMutedColor(), false);
-        body.setLineSpacing(dp(4), 1f);
-        body.setPadding(dp(14), dp(12), dp(14), dp(12));
-        body.setBackground(round(Color.argb(22, 255, 255, 255), dp(17), Color.argb(34, 255, 255, 255), 1));
-        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(-1, -2);
-        bodyLp.topMargin = dp(14);
-        card.addView(body, bodyLp);
-
-        TextView nextButton = habboText(
-                (safeStep == 3 ? t(R.string.tutorial_finish) : t(R.string.tutorial_next)) + "  ›",
-                13,
-                true
-        );
-        nextButton.setTextColor(Color.WHITE);
-        nextButton.setGravity(Gravity.CENTER);
-        nextButton.setSingleLine(true);
-        nextButton.setPadding(dp(18), 0, dp(18), 0);
-        nextButton.setBackground(grad(dp(14), tutorialAccentSecondaryColor(safeStep), accent));
-        LinearLayout.LayoutParams nextLp = new LinearLayout.LayoutParams(-1, dp(42));
-        nextLp.topMargin = dp(14);
-        card.addView(nextButton, nextLp);
-
-        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        cardLp.setMargins(dp(16), 0, dp(16), dp(80));
-        overlay.addView(card, cardLp);
-
-        final boolean[] leaving = {false};
-        final ValueAnimator pulseAnimator = ValueAnimator.ofFloat(0f, 1f);
-        tutorialPulseAnimator = pulseAnimator;
-        pulseAnimator.setDuration(1150L);
-        pulseAnimator.setRepeatCount(ValueAnimator.INFINITE);
-        pulseAnimator.setRepeatMode(ValueAnimator.REVERSE);
-        pulseAnimator.addUpdateListener(animation -> {
-            overlayDrawable.setPulse((float) animation.getAnimatedValue());
-            overlay.invalidate();
-        });
-
-        Runnable advance = () -> {
-            if (leaving[0]) return;
-            leaving[0] = true;
-            try { pulseAnimator.cancel(); } catch (Exception ignored) {}
-            if (tutorialPulseAnimator == pulseAnimator) tutorialPulseAnimator = null;
-            overlay.animate()
-                    .alpha(0f)
-                    .setDuration(170L)
-                    .withEndAction(() -> {
-                        try { screen.removeView(overlay); } catch (Exception ignored) {}
-                        if (tutorialOverlayView == overlay) tutorialOverlayView = null;
-                        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-                        if (safeStep == 0) {
-                            uiHandler.postDelayed(() -> showProfileFeatureTutorial(1), 70L);
-                        } else if (safeStep == 1) {
-                            uiHandler.postDelayed(() -> showProfileFeatureTutorial(2), 70L);
-                        } else if (safeStep == 2) {
-                            sp.edit().putInt(PREF_PROFILE_FEATURES_TUTORIAL_VERSION, CURRENT_PROFILE_FEATURES_TUTORIAL_VERSION).apply();
-                            boolean needsFriendTutorial = sp.getInt(PREF_FRIEND_CARD_TUTORIAL_VERSION, 0) < CURRENT_PROFILE_FEATURES_TUTORIAL_VERSION;
-                            if (needsFriendTutorial && profileFriendTutorialTarget != null && profileFriendTutorialTarget.getParent() != null) {
-                                scrollMainToTutorialTarget(profileFriendTutorialTarget, () -> showProfileFeatureTutorial(3));
-                            } else {
-                                profileFeatureTutorialRunning = false;
-                            }
-                        } else {
-                            sp.edit().putInt(PREF_FRIEND_CARD_TUTORIAL_VERSION, CURRENT_PROFILE_FEATURES_TUTORIAL_VERSION).apply();
-                            profileFeatureTutorialRunning = false;
-                        }
-                    })
-                    .start();
-        };
-
-        overlay.setOnClickListener(v -> advance.run());
-        nextButton.setOnClickListener(v -> advance.run());
-        overlay.setAlpha(0f);
-        card.setAlpha(0f);
-        card.setScaleX(0.95f);
-        card.setScaleY(0.95f);
-        card.setTranslationY(dp(24));
-        screen.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
-        overlay.bringToFront();
-        pulseAnimator.start();
-        overlay.animate().alpha(1f).setDuration(190L).start();
-        card.animate()
-                .alpha(1f)
-                .scaleX(1f)
-                .scaleY(1f)
-                .translationY(0f)
-                .setDuration(390L)
-                .setInterpolator(new android.view.animation.OvershootInterpolator(0.7f))
-                .start();
-    }
-
-    private void scrollToView(ScrollView scroll, View target, int topMargin, Runnable afterScroll) {
-        if (scroll == null || target == null) return;
-        scroll.post(() -> {
-            if (target.getParent() == null) {
-                if (afterScroll != null) afterScroll.run();
-                return;
-            }
-            Rect rect = new Rect();
-            target.getDrawingRect(rect);
-            try {
-                scroll.offsetDescendantRectToMyCoords(target, rect);
-                scroll.smoothScrollTo(0, Math.max(0, rect.top - Math.max(0, topMargin)));
-                if (afterScroll != null) uiHandler.postDelayed(afterScroll, 380L);
-            } catch (Exception ignored) {
-                if (afterScroll != null) afterScroll.run();
-            }
-        });
-    }
-
-    private void maybeShowVisualItemTutorial(FrameLayout host, ScrollView visualScroll) {
-        SharedPreferences sp = getSharedPreferences(PREFS, MODE_PRIVATE);
-        if (sp.getInt(PREF_VISUAL_ITEM_TUTORIAL_VERSION, 0) >= CURRENT_VISUAL_ITEM_TUTORIAL_VERSION) return;
-        if (host == null || visualScroll == null || visualItemTutorialTarget == null) return;
-        if (visualItemTutorialScheduled || visualItemTutorialRunning) return;
-        if (host.getWidth() <= 0 || host.getHeight() <= 0) {
-            uiHandler.postDelayed(() -> maybeShowVisualItemTutorial(host, visualScroll), 180L);
-            return;
-        }
-        visualItemTutorialScheduled = true;
+    private void maybeShowVisualItemTutorial(FrameLayout host, View topBar, View bottomBar) {
+        if (activityDestroyed || !host.hasWindowFocus()
+                || tutorialSeen(PREF_VISUAL_ITEM_TUTORIAL_VERSION, CURRENT_VISUAL_ITEM_TUTORIAL_VERSION)) return;
         View target = visualItemTutorialTarget;
-        scrollToView(visualScroll, target, dp(108), () -> {
-            visualItemTutorialScheduled = false;
-            if (target.getParent() == null) {
-                uiHandler.postDelayed(() -> maybeShowVisualItemTutorial(host, visualScroll), 180L);
-                return;
-            }
-            showVisualItemTutorial(host, target);
-        });
-    }
-
-    private void showVisualItemTutorial(FrameLayout host, View target) {
-        if (host == null || target == null || target.getParent() == null) {
-            visualItemTutorialRunning = false;
-            return;
-        }
-        RectF spotlight = tutorialTargetBounds(host, target, 8);
-        if (spotlight == null) {
-            visualItemTutorialRunning = false;
-            return;
-        }
-
-        visualItemTutorialRunning = true;
-        cancelTutorialPulseAnimation();
-        if (visualTutorialOverlayView != null) detachViewFromParent(visualTutorialOverlayView);
-
-        final FrameLayout overlay = new FrameLayout(this);
-        visualTutorialOverlayView = overlay;
-        if (Build.VERSION.SDK_INT >= 21) overlay.setElevation(dp(80));
-        overlay.setClickable(true);
-        overlay.setFocusable(true);
-        final ProfileTutorialOverlayDrawable overlayDrawable = new ProfileTutorialOverlayDrawable(
-                overlay,
-                target,
-                8,
-                0
-        );
-        overlay.setBackground(overlayDrawable);
-
-        LinearLayout card = new LinearLayout(this);
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(18), dp(18), dp(18), dp(16));
-        card.setBackground(new TutorialCardDrawable(0));
-        card.setLayerType(View.LAYER_TYPE_SOFTWARE, null);
-        if (Build.VERSION.SDK_INT >= 21) card.setElevation(dp(8));
-
-        TextView title = habboText(t(R.string.visual_item_tutorial_title), 21, true);
-        title.setTextColor(primaryTextColor());
-        card.addView(title, new LinearLayout.LayoutParams(-1, -2));
-
-        TextView body = text(t(R.string.visual_item_tutorial_body), 14, themeMutedColor(), false);
-        body.setLineSpacing(dp(4), 1f);
-        body.setPadding(dp(14), dp(12), dp(14), dp(12));
-        body.setBackground(round(Color.argb(22, 255, 255, 255), dp(17), Color.argb(34, 255, 255, 255), 1));
-        LinearLayout.LayoutParams bodyLp = new LinearLayout.LayoutParams(-1, -2);
-        bodyLp.topMargin = dp(14);
-        card.addView(body, bodyLp);
-
-        TextView finish = habboText(t(R.string.tutorial_finish) + "  ›", 13, true);
-        finish.setTextColor(Color.WHITE);
-        finish.setGravity(Gravity.CENTER);
-        finish.setBackground(grad(dp(14), tutorialAccentSecondaryColor(0), tutorialAccentColor(0)));
-        LinearLayout.LayoutParams finishLp = new LinearLayout.LayoutParams(-1, dp(42));
-        finishLp.topMargin = dp(14);
-        card.addView(finish, finishLp);
-
-        FrameLayout.LayoutParams cardLp = new FrameLayout.LayoutParams(-1, -2, Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
-        cardLp.setMargins(dp(16), 0, dp(16), dp(80));
-        overlay.addView(card, cardLp);
-
-        ValueAnimator pulseAnimator = ValueAnimator.ofFloat(0f, 1f);
-        tutorialPulseAnimator = pulseAnimator;
-        pulseAnimator.setDuration(1150L);
-        pulseAnimator.setRepeatCount(ValueAnimator.INFINITE);
-        pulseAnimator.setRepeatMode(ValueAnimator.REVERSE);
-        pulseAnimator.addUpdateListener(animation -> {
-            overlayDrawable.setPulse((float) animation.getAnimatedValue());
-            overlay.invalidate();
-        });
-
-        final boolean[] leaving = {false};
-        Runnable finishTutorial = () -> {
-            if (leaving[0]) return;
-            leaving[0] = true;
-            try { pulseAnimator.cancel(); } catch (Exception ignored) {}
-            if (tutorialPulseAnimator == pulseAnimator) tutorialPulseAnimator = null;
-            overlay.animate().alpha(0f).setDuration(170L).withEndAction(() -> {
-                detachViewFromParent(overlay);
-                if (visualTutorialOverlayView == overlay) visualTutorialOverlayView = null;
-                visualItemTutorialRunning = false;
-                getSharedPreferences(PREFS, MODE_PRIVATE).edit()
-                        .putInt(PREF_VISUAL_ITEM_TUTORIAL_VERSION, CURRENT_VISUAL_ITEM_TUTORIAL_VERSION)
-                        .apply();
-            }).start();
-        };
-
-        overlay.setOnClickListener(v -> finishTutorial.run());
-        finish.setOnClickListener(v -> finishTutorial.run());
-        overlay.setAlpha(0f);
-        card.setAlpha(0f);
-        card.setTranslationY(dp(24));
-        host.addView(overlay, new FrameLayout.LayoutParams(-1, -1));
-        overlay.bringToFront();
-        pulseAnimator.start();
-        overlay.animate().alpha(1f).setDuration(190L).start();
-        card.animate().alpha(1f).translationY(0f).setDuration(390L)
-                .setInterpolator(new android.view.animation.OvershootInterpolator(0.7f)).start();
+        if (tutorialTargetCoveredBy(host, target, topBar) || tutorialTargetCoveredBy(host, target, bottomBar)) return;
+        showTutorialCard(host, target, R.string.visual_item_tutorial_title, R.string.visual_item_tutorial_body,
+                R.string.tutorial_finish, () -> markTutorialSeen(
+                        PREF_VISUAL_ITEM_TUTORIAL_VERSION, CURRENT_VISUAL_ITEM_TUTORIAL_VERSION), null, null);
     }
 
     private void showStartState() {
         resultWrap.removeAllViews();
-        startScreenVisible = activeRenderedProfile == null;
+        setStartScreenVisible(activeRenderedProfile == null);
         if (!startScreenVisible || searchInProgress) return;
         LinearLayout empty = neutralCard(dp(24));
         empty.setPadding(dp(sectionPadding()), dp(compactUi ? 24 : 40), dp(sectionPadding()), dp(compactUi ? 24 : 40));
@@ -3847,9 +4024,423 @@ public class MainActivity extends Activity {
         resultWrap.addView(empty, lp(-1, -2, 0, 0, 0, 20));
     }
 
+    private void setStartScreenVisible(boolean visible) {
+        startScreenVisible = visible;
+        updateHotelPhotoFeed();
+    }
+
+    private void updateHotelPhotoFeed() {
+        if (homePhotosHost == null) return;
+        if (!startScreenVisible || searchInProgress) {
+            clearHotelPhotoFeed();
+            return;
+        }
+        String hotel = normalizeHotelKey(currentHotelKey);
+        if (homePhotoFeed != null && homePhotoFeed.hotel.equals(hotel)) return;
+        clearHotelPhotoFeed();
+        homePhotoFeed = new HotelPhotoFeed(hotel);
+        homePhotosHost.setVisibility(View.VISIBLE);
+        homePhotoFeed.loadNextPage();
+    }
+
+    private void clearHotelPhotoFeed() {
+        if (homePhotoFeed != null && homePhotoFeed.request != null) homePhotoFeed.request.cancel(true);
+        homePhotoFeed = null;
+        if (homePhotosHost == null) return;
+        if (homePhotosHost.getChildCount() > 0) {
+            clearGalleryImages(homePhotosHost);
+            homePhotosHost.removeAllViews();
+        }
+        homePhotosHost.setVisibility(View.GONE);
+    }
+
+    private final class HotelPhotoFeed {
+        final String hotel;
+        final LinearLayout rows;
+        final LinearLayout footer;
+        final Map<String, String> shownPhotos = new LinkedHashMap<>();
+        boolean firstPageLoaded;
+        boolean initialPageFailed;
+        boolean initialPageSettled;
+        boolean firstPhotoSettled;
+        boolean cacheRead;
+        boolean retryPreferredAfterInitialPage;
+        long oldestShownTime = Long.MAX_VALUE;
+        OfficialHotelPhotos officialPhotos;
+        int officialBatches;
+        int nextPage = 1;
+        Future<?> request;
+
+        HotelPhotoFeed(String hotel) {
+            this.hotel = hotel;
+            LinearLayout section = new LinearLayout(MainActivity.this);
+            section.setOrientation(LinearLayout.VERTICAL);
+            homePhotosHost.addView(section, new FrameLayout.LayoutParams(-1, -2));
+
+            LinearLayout header = new LinearLayout(MainActivity.this);
+            header.setGravity(Gravity.CENTER_VERTICAL);
+            TextView title = text(t(R.string.hotel_photo_feed_title), 18, primaryTextColor(), true);
+            title.setIncludeFontPadding(true);
+            header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
+            ImageView flag = new ImageView(MainActivity.this);
+            flag.setImageDrawable(new HotelFlagDrawable(hotel));
+            flag.setContentDescription(hotelName(hotel));
+            header.addView(flag, lp(dp(23), dp(16), 8, 0, 0, 0));
+            section.addView(header, lp(-1, -2, 0, 0, 0, 12));
+            rows = collectionContent(section);
+            footer = collectionContent(section);
+        }
+
+        void loadNextPage() {
+            if (request != null || nextPage == 0) return;
+            if (officialPhotos != null) {
+                showNextOfficialBatch();
+                return;
+            }
+            loadFromSources(nextPage, false);
+        }
+
+        void recoverPreferredSource() {
+            if (request != null) {
+                if (!initialPageSettled) retryPreferredAfterInitialPage = true;
+            } else if (initialPageFailed) {
+                loadNextPage();
+            } else if (officialPhotos != null && officialBatches == 1) {
+                loadFromSources(1, true);
+            }
+        }
+
+        private void loadFromSources(int pageNumber, boolean recovering) {
+            String url = HabbodexProfilePage.hotelPhotosUrl(habbodexHotelCode(hotel), pageNumber);
+            boolean usePreferred = debugHabbodexEnabled && (!habbodexAvailabilityKnown || habbodexAvailable);
+            boolean readCache = usePreferred && pageNumber == 1 && !cacheRead;
+            Set<String> alreadyShown = pageNumber == 1 ? Collections.emptySet() : new HashSet<>(shownPhotos.keySet());
+            long resumeBefore = pageNumber == 1 ? Long.MAX_VALUE : oldestShownTime;
+            cacheRead = true;
+            if (!recovering) {
+                footer.removeAllViews();
+                if (shownPhotos.isEmpty()) footer.addView(hotelPhotoCard(null, "", hotel, true, null));
+                else collectionProgress(footer);
+            }
+            request = executor.submit(() -> {
+                if (readCache) {
+                    HabbodexProfilePage cached = readCachedHotelPhotos(hotel);
+                    if (cached != null) runOnUiThread(() -> showCachedPage(cached));
+                }
+                HabbodexProfilePage page = null;
+                OfficialHotelPhotos fallback = null;
+                if (usePreferred) {
+                    try {
+                        Object response = fetchHabbodexViaWebViewOnce(url, HabbodexRequest.PHOTO_FEED);
+                        page = HabbodexProfilePage.decode(response, pageNumber, HabbodexProfilePage.HOTEL_PHOTOS_LIMIT);
+                        if (pageNumber == 1) {
+                            if (page.items.stream().noneMatch(photo -> !hotelPhotoKey(photo).isEmpty())) page = null;
+                            else if (!Thread.currentThread().isInterrupted()) cacheHotelPhotos(hotel, response.toString());
+                        }
+                        if (page != null) setHabbodexAvailability(true);
+                    } catch (InterruptedException cancelled) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    } catch (Exception error) {
+                        AppDiagnostics.failure("hotel_photo_feed", error);
+                    }
+                }
+                if (!recovering && page == null && !Thread.currentThread().isInterrupted()) {
+                    try {
+                        Object photos = getJsonAny("https://" + hotelDomain(hotel) + OfficialHotelPhotos.PATH);
+                        fallback = OfficialHotelPhotos.decode(photos, photo -> {
+                            String key = hotelPhotoKey(photo);
+                            return !key.isEmpty() && !alreadyShown.contains(key)
+                                    && photo.optLong("time", Long.MIN_VALUE) <= resumeBefore;
+                        });
+                    } catch (InterruptedException cancelled) {
+                        Thread.currentThread().interrupt();
+                        return;
+                    } catch (Exception error) {
+                        AppDiagnostics.failure("official_hotel_photos", error);
+                    }
+                }
+                HabbodexProfilePage result = page;
+                OfficialHotelPhotos official = fallback;
+                runOnUiThread(() -> {
+                    if (activityDestroyed || homePhotoFeed != this) return;
+                    boolean recover = retryPreferredAfterInitialPage;
+                    retryPreferredAfterInitialPage = false;
+                    if (recovering && result == null) {
+                        request = null;
+                        return;
+                    }
+                    finishPage(pageNumber, result, official);
+                    if (recover && habbodexAvailable && result == null) recoverPreferredSource();
+                });
+            });
+        }
+
+        void showCachedPage(HabbodexProfilePage page) {
+            if (activityDestroyed || homePhotoFeed != this || firstPageLoaded) return;
+            appendPhotos(page.items);
+            if (!shownPhotos.isEmpty()) footer.removeAllViews();
+        }
+
+        void finishPage(int number, HabbodexProfilePage page, OfficialHotelPhotos fallback) {
+            if (activityDestroyed || homePhotoFeed != this) return;
+            request = null;
+            footer.removeAllViews();
+            if (number == 1) initialPageSettled = true;
+            if (page == null && fallback == null) {
+                if (number == 1) initialPageFailed = true;
+                collectionFailure(footer, this::loadNextPage);
+                finishOpeningPhotosIfReady();
+                return;
+            }
+            List<JSONObject> photos = fallback == null ? page.items
+                    : fallback.nextBatch(HabbodexProfilePage.HOTEL_PHOTOS_LIMIT);
+            if (number == 1) {
+                firstPageLoaded = true;
+                initialPageFailed = false;
+                if (!shownPhotos.isEmpty() && !sameFirstPhotos(photos)) {
+                    clearGalleryImages(rows);
+                    rows.removeAllViews();
+                    shownPhotos.clear();
+                    firstPhotoSettled = false;
+                    oldestShownTime = Long.MAX_VALUE;
+                }
+                if (fallback != null && !photos.isEmpty()) {
+                    String snapshot = new JSONArray(photos).toString();
+                    executor.execute(() -> cacheHotelPhotos(hotel, snapshot));
+                }
+            }
+            if (number == 1 || fallback != null) {
+                officialPhotos = fallback;
+                officialBatches = fallback == null ? 0 : 1;
+            }
+            appendPhotos(photos);
+            nextPage = fallback == null ? page.nextPage : (fallback.hasMore() ? number + 1 : 0);
+            updateFooter();
+            finishOpeningPhotosIfReady();
+        }
+
+        private void showNextOfficialBatch() {
+            officialBatches++;
+            appendPhotos(officialPhotos.nextBatch(HabbodexProfilePage.HOTEL_PHOTOS_LIMIT));
+            nextPage = officialPhotos.hasMore() ? nextPage + 1 : 0;
+            updateFooter();
+        }
+
+        private void updateFooter() {
+            footer.removeAllViews();
+            if (shownPhotos.isEmpty()) footer.addView(centerNote(t(R.string.room_photos_empty_title)));
+            if (nextPage > 0) {
+                TextView more = dialogButton(t(R.string.photo_show_more));
+                more.setOnClickListener(v -> loadNextPage());
+                footer.addView(more, lp(-1, -2, 0, 2, 0, 0));
+                more.setMinHeight(dp(46));
+            }
+        }
+
+        private boolean sameFirstPhotos(List<JSONObject> photos) {
+            Map<String, String> incoming = new LinkedHashMap<>();
+            for (JSONObject photo : photos) {
+                String key = hotelPhotoKey(photo);
+                if (!key.isEmpty()) incoming.putIfAbsent(key, photo.toString());
+            }
+            return new ArrayList<>(incoming.entrySet()).equals(new ArrayList<>(shownPhotos.entrySet()));
+        }
+
+        private void appendPhotos(List<JSONObject> photos) {
+            for (JSONObject photo : photos) {
+                String key = hotelPhotoKey(photo);
+                if (!key.isEmpty() && shownPhotos.putIfAbsent(key, photo.toString()) == null) {
+                    boolean firstImage = shownPhotos.size() == 1;
+                    Runnable firstImageReady = openingLoad != null && firstImage ? () -> {
+                        firstPhotoSettled = true;
+                        finishOpeningPhotosIfReady();
+                    } : null;
+                    rows.addView(hotelPhotoCard(photo, getPhotoUrl(photo), hotel, firstImage, firstImageReady));
+                    oldestShownTime = Math.min(oldestShownTime,
+                            photo.optLong("creationTime", photo.optLong("time", Long.MAX_VALUE)));
+                }
+            }
+        }
+
+        private void finishOpeningPhotosIfReady() {
+            if (homePhotoFeed == this && initialPageSettled && (firstPhotoSettled || shownPhotos.isEmpty())) {
+                finishOpeningStep(OpeningLoad.Step.PHOTOS);
+            }
+        }
+    }
+
+    private String hotelPhotoKey(JSONObject photo) {
+        String url = getPhotoUrl(photo);
+        if (!url.startsWith("https://")) return "";
+        String id = firstText(photo, "id", "photoId");
+        return id.isEmpty() ? url : id;
+    }
+
+    private File hotelPhotoCacheFile(String hotel) {
+        return new File(getCacheDir(), "hotel-photos-" + hotel + ".json");
+    }
+
+    private HabbodexProfilePage readCachedHotelPhotos(String hotel) {
+        try {
+            byte[] data;
+            synchronized (hotelPhotoCacheLock) {
+                File file = hotelPhotoCacheFile(hotel);
+                if (!file.isFile() || file.length() > 256 * 1024
+                        || System.currentTimeMillis() - file.lastModified() > HOTEL_PHOTO_CACHE_MAX_AGE_MS) return null;
+                data = new android.util.AtomicFile(file).readFully();
+            }
+            Object response = parseCachedJsonBody(new String(data, java.nio.charset.StandardCharsets.UTF_8));
+            return HabbodexProfilePage.decode(response, 1, HabbodexProfilePage.HOTEL_PHOTOS_LIMIT);
+        } catch (Exception ignored) { return null; }
+    }
+
+    private void cacheHotelPhotos(String hotel, String response) {
+        byte[] data = response.getBytes(java.nio.charset.StandardCharsets.UTF_8);
+        if (data.length > 256 * 1024) return;
+        synchronized (hotelPhotoCacheLock) {
+            android.util.AtomicFile file = new android.util.AtomicFile(hotelPhotoCacheFile(hotel));
+            FileOutputStream stream = null;
+            try {
+                stream = file.startWrite();
+                stream.write(data);
+                file.finishWrite(stream);
+            } catch (IOException error) {
+                file.failWrite(stream);
+            }
+        }
+    }
+
+    private View hotelPhotoCard(JSONObject photo, String imageUrl, String hotel,
+                                boolean leadPhoto, Runnable imageSettled) {
+        LinearLayout card = new LinearLayout(this);
+        card.setOrientation(LinearLayout.VERTICAL);
+        card.setBackground(round(subtleSurfaceColor(), dp(16), Color.TRANSPARENT, 0));
+        card.setClipToOutline(true);
+        card.setLayoutParams(lp(-1, -2, 0, 0, 0, 12));
+        FrameLayout photoStage = new FrameLayout(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int width = View.MeasureSpec.getSize(widthSpec);
+                super.onMeasure(widthSpec, View.MeasureSpec.makeMeasureSpec(width, View.MeasureSpec.EXACTLY));
+            }
+        };
+        card.addView(photoStage, new LinearLayout.LayoutParams(-1, -2));
+        photoStage.setBackgroundColor(skeletonFillColor());
+        LinearLayout info = collectionContent(card);
+        info.setPadding(dp(12), dp(10), dp(12), dp(10));
+        info.setMinimumHeight(dp(86));
+        if (photo == null) {
+            card.setContentDescription(t(R.string.loading_photos));
+            info.addView(skeletonBlock(dp(135), dp(12), dp(6)), lp(dp(135), dp(12), 0, 2, 0, 10));
+            LinearLayout authorStub = new LinearLayout(this);
+            authorStub.setGravity(Gravity.CENTER_VERTICAL);
+            authorStub.addView(skeletonBlock(dp(30), dp(30), dp(999)));
+            authorStub.addView(skeletonBlock(dp(88), dp(12), dp(6)), lp(dp(88), dp(12), 8, 0, 0, 0));
+            info.addView(authorStub);
+            return card;
+        }
+
+        ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        image.setContentDescription(t(R.string.photos));
+        image.setOnClickListener(v -> showPhotoDialog(photo));
+        photoStage.addView(image, new FrameLayout.LayoutParams(-1, -1));
+        com.bumptech.glide.RequestBuilder<Drawable> request = Glide.with(this).load(imageUrl)
+                .priority(leadPhoto ? Priority.HIGH : Priority.NORMAL)
+                .diskCacheStrategy(DiskCacheStrategy.DATA)
+                .fitCenter().dontAnimate().error(R.drawable.quarto);
+        if (imageSettled != null) request.listener(new RequestListener<Drawable>() {
+            private void notifyAfterImageChanges() {
+                image.post(() -> {
+                    if (image.isAttachedToWindow()) imageSettled.run();
+                });
+            }
+
+            @Override public boolean onLoadFailed(GlideException error, Object model, Target<Drawable> target, boolean first) {
+                notifyAfterImageChanges();
+                return false;
+            }
+
+            @Override public boolean onResourceReady(Drawable resource, Object model, Target<Drawable> target,
+                                                     DataSource source, boolean first) {
+                notifyAfterImageChanges();
+                return false;
+            }
+        });
+        if (leadPhoto) request.into(image);
+        else loadImageNearViewport(image, mainScroll, () -> request.into(image));
+
+        TextView date = text(getPhotoDateTime(photo), 13, themeMutedColor(), false);
+        date.setIncludeFontPadding(true);
+        info.addView(date, lp(-1, -2, 0, 0, 0, 4));
+
+        LinearLayout authorLine = new LinearLayout(this);
+        authorLine.setGravity(Gravity.CENTER_VERTICAL);
+        String author = getPhotoAuthorName(photo);
+        if (!author.isEmpty()) {
+            String authorId = getPhotoAuthorId(photo);
+            String figure = getPhotoAuthorFigure(photo);
+            LinearLayout authorRow = new LinearLayout(this);
+            authorRow.setGravity(Gravity.CENTER_VERTICAL);
+            authorRow.setBackground(ripple(round(subtleSurfaceColor(), dp(10), Color.TRANSPARENT, 0)));
+            authorRow.setOnClickListener(v -> openProfileReference(author, authorId, figure, hotel));
+            ImageView head = new ImageView(this);
+            head.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            authorRow.addView(head, lp(dp(32), dp(32), 0, 0, 6, 0));
+            Runnable loadHead = () -> loadHeadImageForKnownProfile(head, figure, authorId, author, hotel);
+            if (leadPhoto) loadHead.run();
+            else loadImageNearViewport(head, mainScroll, loadHead);
+            TextView nick = habboText(author, 15, true);
+            nick.setTextColor(primaryTextColor());
+            nick.setIncludeFontPadding(true);
+            authorRow.addView(nick, new LinearLayout.LayoutParams(0, -2, 1));
+            authorLine.addView(authorRow, new LinearLayout.LayoutParams(0, -2, 1));
+        } else {
+            authorLine.addView(new Space(this), new LinearLayout.LayoutParams(0, 1, 1));
+        }
+        int size = dp(BottomNavIconDrawable.SIZE_DP);
+        LinearLayout.LayoutParams likesLayout = new LinearLayout.LayoutParams(size, size);
+        likesLayout.setMarginStart(dp(8));
+        authorLine.addView(hotelPhotoLikes(getPhotoLikesCount(photo)), likesLayout);
+        info.addView(authorLine, lp(-1, -2, 0, 0, 0, 0));
+        return card;
+    }
+
+    private View hotelPhotoLikes(int likesCount) {
+        String count = formatCount(likesCount);
+        int size = dp(BottomNavIconDrawable.SIZE_DP);
+        FrameLayout badge = new FrameLayout(this);
+        badge.setContentDescription(t(R.string.likes) + " " + count);
+        badge.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_YES);
+
+        ImageView heart = new ImageView(this);
+        heart.setImageDrawable(new BottomNavIconDrawable("heart", readableAccent(Color.WHITE, Color.BLACK), true));
+        heart.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        badge.addView(heart, new FrameLayout.LayoutParams(size, size, Gravity.CENTER));
+
+        TextView number = text(count, 10, Color.WHITE, true);
+        number.setTextColor(Color.WHITE);
+        number.setTypeface(Typeface.create("sans-serif-condensed", Typeface.BOLD));
+        number.setGravity(Gravity.CENTER);
+        number.setIncludeFontPadding(false);
+        number.setSingleLine(true);
+        number.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        float maxSize = Math.min(number.getTextSize(), size / 3f);
+        float maxWidth = size * .47f;
+        number.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, maxSize);
+        float textWidth = number.getPaint().measureText(count);
+        if (textWidth > maxWidth) {
+            number.setTextSize(android.util.TypedValue.COMPLEX_UNIT_PX, maxSize * maxWidth / textWidth);
+        }
+        number.setTranslationY(-dp(1));
+        badge.addView(number, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        return badge;
+    }
+
     private void setSearchTextProgrammatically(String value) {
         suppressSuggestions = true;
         suggestionRequestId++;
+        cancelSuggestionWork();
         setSuggestionsVisible(false);
         if (searchInput != null) {
             programmaticSearchTextChange = true;
@@ -3891,7 +4482,7 @@ public class MainActivity extends Activity {
         final int token = beginProfileRequest();
         activeSearchNick = nickKey;
         searchInProgress = true;
-        startScreenVisible = false;
+        setStartScreenVisible(false);
 
         currentLoadedNick = "";
         currentProfilePrivate = false;
@@ -3957,9 +4548,13 @@ public class MainActivity extends Activity {
 
     private int beginProfileRequest() {
         final int requestToken = ++activeSearchToken;
-        primaryProgressWasVisible = true;
+        dismissTutorialOverlay(tutorialOverlayView);
+        uiHandler.removeCallbacks(profileTutorialCheck);
+        profileTutorialStep = 0;
+        lastProfileHintScrollY = -1;
         for (RoomPhotoGallerySession gallery : new ArrayList<>(roomPhotoGalleries)) gallery.dialog.dismiss();
         if (activePhotoViewer != null) activePhotoViewer.dialog.dismiss();
+        profileCollections = null;
         if (profileProgressAnimator != null) profileProgressAnimator.cancel();
         profileProgressAnimator = null;
         displayedProfileProgressPct = 0;
@@ -3969,8 +4564,6 @@ public class MainActivity extends Activity {
             profileSectionTaskCount = 0;
             profilePendingSectionLabels.clear();
         }
-        profileProgressFills.clear();
-        profileProgressLabels.clear();
         if (!restoringProfile) pendingProfileRestore = null;
         if (!restoringProfile && mainScroll != null) {
             final ScrollView scroll = mainScroll;
@@ -4022,7 +4615,7 @@ public class MainActivity extends Activity {
             synchronized (source) {
                 reconcileProfileSources(source);
                 enrichPhotoRoomInfo(source);
-                snapshot = copyProfileResult(source);
+                snapshot = copyProfileForDisplay(source);
             }
             runOnUiThread(() -> finishInitialProfileSnapshot(snapshot, source, token, preferUniqueId));
         });
@@ -4030,6 +4623,10 @@ public class MainActivity extends Activity {
 
     private void finishInitialProfileSnapshot(ProfileResult snapshot, ProfileResult source, int token, boolean preferUniqueId) {
         if (!isActiveToken(token)) return;
+        if (snapshot.officialOnly == habbodexAvailable) {
+            finishInitialProfileLoad(source, token, preferUniqueId);
+            return;
+        }
         searchInProgress = false;
         activeSearchNick = "";
 
@@ -4059,8 +4656,8 @@ public class MainActivity extends Activity {
                 : snapshot.name;
         currentLoadedNick = normalizeNickKey(loadedReference);
         hidePullRefreshIndicator();
-        maybeShowProfileFeaturesTutorial();
-        publishProgressiveProfile(source, token, 0L);
+        scheduleProfileTutorialCheck();
+        refreshOpenProfileAvailability();
         if (profileProgressFinishing && displayedProfileProgressPct >= 99.9f) finishProfileProgressAnimation(token);
         uiHandler.post(this::openPendingNotificationProfile);
     }
@@ -4125,7 +4722,6 @@ public class MainActivity extends Activity {
         activeRenderedProfile = null;
         activeProfileSource = null;
         currentProfilePrivate = false;
-        profilePrimaryProgressAnchor = null;
 
         currentHotelKey = hotel;
         getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_HOTEL, currentHotelKey).apply();
@@ -4219,7 +4815,7 @@ public class MainActivity extends Activity {
         final int token = beginProfileRequest();
         activeSearchNick = idKey;
         searchInProgress = true;
-        startScreenVisible = false;
+        setStartScreenVisible(false);
 
         currentLoadedNick = "";
         currentProfilePrivate = false;
@@ -4292,8 +4888,8 @@ public class MainActivity extends Activity {
         JSONObject base = validProfileObject(officialUser);
         JSONObject dexProfile = null;
         if (base == null && !r.uniqueId.isEmpty()) {
-            dexProfile = fetchDirectHabbodexProfile(r.uniqueId);
-            if (dexProfile != null && !isSameProfileId(r.uniqueId, dexProfile)) dexProfile = null;
+            dexProfile = fetchDirectHabbodexProfile(r.uniqueId, HabbodexRequest.LOOKUP);
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
             base = validProfileObject(dexProfile);
         }
         if (base == null) throw new ProfileNotFoundException(r.searchedNick, new ArrayList<>());
@@ -4350,9 +4946,6 @@ public class MainActivity extends Activity {
         JSONObject habboPublic = validProfileObject(
                 tryJson(habboApiUrl("/api/public/users?name=" + enc(nick)))
         );
-        Future<JSONObject> suggestFuture = habboPublic == null
-                ? executor.submit(() -> fetchHabbodexSuggestions(nick))
-                : null;
         if (habboPublic != null) {
             updateLoadingProfileFigureHint(
                     firstText(habboPublic, "figureString", "figure", "figure_string"),
@@ -4363,8 +4956,13 @@ public class MainActivity extends Activity {
         JSONObject complementByName = null;
         JSONObject suggest = null;
         if (habboPublic == null) {
-            try { suggest = suggestFuture.get(30, TimeUnit.SECONDS); }
-            catch(Exception ignored) { suggestFuture.cancel(true); }
+            Object response = tryHabbodexLookup(habbodexSuggestUrl(nick, r.hotelKey));
+            if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+            if (HabbodexProfilePage.isSuggestionResponse(response)) {
+                setHabbodexAvailability(true);
+                suggest = response instanceof JSONObject ? unwrap((JSONObject) response)
+                        : new JSONObject().put("data", response);
+            }
             complementByName = resolveHabbodexProfileFromSuggestions(suggest, nick);
         }
 
@@ -4437,376 +5035,244 @@ public class MainActivity extends Activity {
         startProgressiveProfileLoading(r, token, 0L);
     }
 
-    private void startProgressiveProfileLoading(
-            ProfileResult r,
-            int token,
-            long firstRenderReleaseAt
-    ) {
-        if (r == null || r.uniqueId == null || r.uniqueId.trim().isEmpty()
-                || !isActiveToken(token)) return;
+    private static final class ProfileSectionLoad {
+        final int label;
+        final Runnable fetch;
 
-        activeProfileSource = r;
-        final String uniqueId = r.uniqueId.trim();
-        final boolean restrictedProfile = !mayLoadOfficialProfileSections(r);
-        synchronized (profileProgressLock) {
-            if (!isActiveToken(token)) return;
-            profileSectionsInProgress = true;
-            inlineProgressPct = Math.max(20, inlineProgressPct);
-            inlineProgressMessage = t(R.string.loading_details);
+        ProfileSectionLoad(int label, Runnable fetch) {
+            this.label = label;
+            this.fetch = fetch;
         }
-        updateLoadingSkeletonProgress(token, inlineProgressPct);
-        uiHandler.post(this::updateFloatingProfileProgressIndicators);
+    }
 
-        // O perfil principal já foi liberado. Daqui em diante cada seção é
-        // independente: uma rota lenta do histórico não segura as demais.
-        // Em perfis públicos há uma tarefa adicional para os grupos do HabboDex,
-        // pois a rota dedicada fornece o campo `owner`. Emblemas continuam
-        // paginados antes do perfil oficial responder para evitar materializar
-        // milhares de itens na interface.
-        final int taskCount = restrictedProfile ? 7 : 9;
-        synchronized (profileProgressLock) {
-            profileSectionTaskCount = taskCount;
-            int[] messages = {R.string.loading_names_history, R.string.loading_history,
-                    R.string.loading_mottos_history, R.string.loading_styles_friends,
-                    R.string.loading_history, R.string.loading_details,
-                    restrictedProfile ? R.string.loading_rooms_groups : R.string.loading_details,
-                    R.string.loading_rooms_groups, R.string.loading_photos};
-            profilePendingSectionLabels.clear();
-            for (int i = 0; i < taskCount; i++) profilePendingSectionLabels.put(i, messages[i]);
-        }
-        final AtomicInteger pendingGroups = new AtomicInteger(taskCount);
+    private boolean startProgressiveProfileLoading(ProfileResult r, int token, long firstRenderReleaseAt) {
+        if (r == null || r.uniqueId.isEmpty() || !isActiveToken(token)) return false;
+
+        final String id = r.uniqueId.trim();
+        final boolean publicProfile = mayLoadOfficialProfileSections(r);
+        final ProfileResult official;
+        final boolean history;
+        final boolean checkAvailability;
         synchronized (r) {
-            r.badgesPagedMode = true;
+            if (r.officialFallback == null) r.officialFallback = createOfficialFallback(r);
+            official = r.officialFallback;
+            checkAvailability = !habbodexAvailable;
+            history = !checkAvailability && !r.historyRequested;
+            if (history) {
+                r.historyRequested = true;
+                if (r.badgesWithAchievements.isEmpty()) r.badgesPagedMode = true;
+            }
         }
-        // As coleções oficiais são iniciadas uma única vez e compartilhadas.
-        // Amigos e emblemas continuam visíveis mesmo sem as datas complementares;
-        // quando elas chegam, os itens são enriquecidos normalmente.
-        final Future<JSONObject> officialProfileFuture = restrictedProfile
-                ? null
-                : profileRequestsExecutor.submit(() -> fetchOfficialProfileCollections(uniqueId));
-
-        // 1) Nomes anteriores são críticos. Não aceita uma resposta vazia transitória
-        // do cache como confirmação definitiva: tenta rota dedicada, perfil completo
-        // e busca por nome antes de concluir que não existe histórico.
-        profileSectionsExecutor.execute(() -> {
-            try {
-                ProfileSectionPayload names = fetchCriticalPreviousNames(
-                        uniqueId,
-                        r.name
-                );
-                if (!isActiveToken(token)) return;
-                if (names.success || !names.items.isEmpty()) {
-                    synchronized (r) {
-                        if (!names.items.isEmpty()) {
-                            putComplementSectionLocked(r, "previousNames", names.items);
-                        }
-                        reconcileProfileSources(r);
-                        enrichPhotoRoomInfo(r);
-                    }
-
-                    publishProgressiveProfile(r, token, firstRenderReleaseAt);
-                }
-            } finally {
-                finishProfileSectionsGroup(r, token, firstRenderReleaseAt, pendingGroups, 0);
-            }
+        activeProfileSource = r;
+        if (checkAvailability) uiHandler.post(() -> {
+            if (isActiveToken(token) && !habbodexAvailable) checkHabbodexAvailability();
         });
-
-        // 2) Perfil completo do HabboDex serve apenas como enriquecimento/fallback.
-        profileSectionsExecutor.execute(() -> {
-            try {
-                // Dá vantagem às duas seções críticas (nomes e amigos).
-                sleepCriticalRetry(1);
-                JSONObject historicalProfile = fetchDirectHabbodexProfile(uniqueId);
-                if (!isActiveToken(token) || historicalProfile == null) return;
+        ArrayList<ProfileSectionLoad> jobs = new ArrayList<>();
+        if (publicProfile && !official.officialProfileAttempted) {
+            jobs.add(new ProfileSectionLoad(R.string.loading_details, () -> {
+                JSONObject payload = fetchOfficialProfileCollections(id);
+                if (!isActiveToken(token)) return;
                 synchronized (r) {
-                    applyComplementProfileData(
-                            r,
-                            mergeComplementPayloads(historicalProfile, r.dexProfile)
-                    );
+                    r.officialProfileAttempted = true;
+                    synchronized (official) {
+                        official.officialProfileAttempted = true;
+                        if (payload != null) applyOfficialProfileData(official, copyJsonObject(payload));
+                        reconcileProfileSources(official);
+                    }
+                    if (payload != null) applyOfficialProfileData(r, payload);
                     reconcileProfileSources(r);
+                    enrichSelectedBadgesWithOwnership(r);
                     enrichPhotoRoomInfo(r);
                 }
-
-                publishProgressiveProfile(r, token, firstRenderReleaseAt);
-            } finally {
-                finishProfileSectionsGroup(r, token, firstRenderReleaseAt, pendingGroups, 1);
-            }
-        });
-
-        // Missões e visuais continuam por páginas, sem limitar o total do histórico.
-        profileSectionsExecutor.execute(() -> {
-            try {
-                sleepCriticalRetry(1);
-                PageResult mottos = fetchPage(uniqueId, "previous-mottos", "previousMottos", 1, 100);
+            }));
+        } else if (!publicProfile) {
+            r.officialProfileAttempted = true;
+        }
+        if (publicProfile && !official.officialPhotosAttempted) {
+            jobs.add(new ProfileSectionLoad(R.string.loading_photos, () -> {
+                ArrayList<JSONObject> photos = new ArrayList<>();
+                boolean success = false;
+                try {
+                    photos = fetchOfficialPhotos(id);
+                    success = true;
+                } catch (Exception error) { AppDiagnostics.failure("official_photos", error); }
                 if (!isActiveToken(token)) return;
                 synchronized (r) {
-                    if (mottos.success) {
-                        r.previousMottos = mergeMottoLists(r.previousMottos, mottos.items);
-                        r.mottosTotal = Math.max(r.previousMottos.size(), mottos.total);
-                        r.mottosHasMore = mottos.hasMore || r.mottosTotal > r.previousMottos.size();
-                        r.mottosNextPage = r.mottosHasMore ? Math.max(2, mottos.nextPage) : 0;
+                    synchronized (official) {
+                        applyOfficialPhotosData(official, photos, success);
+                        enrichPhotoRoomInfo(official);
                     }
-                    reconcileProfileSources(r);
-                }
-                publishProgressiveProfile(r, token, firstRenderReleaseAt);
-                updateProfileSectionLabel(token, 2, R.string.loading_looks_history);
-                PageResult styles = fetchPage(uniqueId, "previous-styles", "previousStyles", 1, 100);
-                if (!isActiveToken(token)) return;
-                synchronized (r) {
-                    if (styles.success) {
-                        r.stylesRemotePaged = styles.hasMore;
-                        r.stylesRemoteNextPage = styles.hasMore ? Math.max(2, styles.nextPage) : 0;
-                        r.stylesTotal = Math.max(r.stylesTotal, styles.total);
-                        applyLocalStylesSource(r, mergeLists(r.allStylesSource, styles.items));
-                    }
-                    reconcileProfileSources(r);
-                    enrichPhotoRoomInfo(r);
-                }
-                publishProgressiveProfile(r, token, firstRenderReleaseAt);
-            } finally {
-                finishProfileSectionsGroup(r, token, firstRenderReleaseAt, pendingGroups, 2);
-            }
-        });
-
-        // 4) Amigos atuais usam paginação progressiva quando o complemento responde.
-        // Sem ele, a lista completa da API oficial permanece disponível, apenas sem datas.
-        profileSectionsExecutor.execute(() -> {
-            try {
-                PageResult firstFriends = fetchCriticalFriendsPage(
-                        uniqueId,
-                        1,
-                        100,
-                        true
-                );
-                if (!isActiveToken(token)) return;
-                JSONObject officialForFriends = restrictedProfile
-                        ? null
-                        : awaitFutureValue(officialProfileFuture);
-
-                if (firstFriends != null
-                        && firstFriends.success
-                        && firstFriends.items != null
-                        && !firstFriends.items.isEmpty()) {
-                    synchronized (r) {
-                        if (!restrictedProfile) {
-                            r.officialProfileAttempted = true;
-                            if (officialForFriends != null) {
-                                applyOfficialProfileData(r, officialForFriends);
-                            }
-                        }
-
-                        ArrayList<JSONObject> datedPage = new ArrayList<>(firstFriends.items);
-                        ArrayList<JSONObject> officialFriends = officialForFriends == null
-                                ? new ArrayList<>()
-                                : extractList(officialForFriends, "friends");
-                        // Enriquece a página atual; datas ausentes não escondem amigos.
-                        datedPage = mergeListsEnrichingPrimary(datedPage, officialFriends, false);
-                        FriendRecords.applyCurrentPresence(datedPage, officialFriends);
-
-                        r.friendsPagedMode = true;
-                        r.friends = datedPage;
-                        r.friendsTotal = Math.max(firstFriends.total, officialFriends.size());
-                        r.friendsNextPage = firstFriends.nextPage;
-                        r.friendsHasMore = firstFriends.hasMore
-                                || (r.friendsTotal > 0 && r.friends.size() < r.friendsTotal);
-                        if (r.friendsHasMore && r.friendsNextPage <= 1) {
-                            r.friendsNextPage = 2;
-                        }
-                        r.friendsDatesReady = true;
-                        reconcileProfileSources(r);
-                        enrichPhotoRoomInfo(r);
-
-                        // Se removidos abriu automaticamente enquanto os amigos carregavam,
-                        // volta para a aba principal. Escolha manual continua sendo respeitada.
-                        if (!r.friendsTabSelectionTouched) {
-                            r.friendsTabShowingRemoved = false;
-                            r.friendsTabPage = 1;
-                        }
-                    }
-
-                    publishProgressiveProfile(r, token, firstRenderReleaseAt);
-                }
-            } finally {
-                finishProfileSectionsGroup(r, token, firstRenderReleaseAt, pendingGroups, 3);
-            }
-        });
-
-        // 5) Amigos removidos não bloqueiam os atuais e começam com uma página.
-        profileSectionsExecutor.execute(() -> {
-            try {
-                sleepCriticalRetry(1);
-                PageResult removed = fetchPage(
-                        uniqueId,
-                        "previous-friends",
-                        "previousFriends",
-                        1,
-                        100
-                );
-                if (!isActiveToken(token)) return;
-                if (removed.success) {
-                    synchronized (r) {
-                        putComplementSectionLocked(r, "previousFriends", removed.items);
-                        r.removedFriendsTotal = Math.max(removed.total, removed.items.size());
-                        r.removedFriendsNextPage = removed.nextPage;
-                        r.removedFriendsHasMore = removed.hasMore
-                                || r.removedFriendsTotal > removed.items.size();
-                        if (r.removedFriendsHasMore && r.removedFriendsNextPage <= 1) {
-                            r.removedFriendsNextPage = 2;
-                        }
-                        reconcileProfileSources(r);
+                    if (!r.officialPhotosAttempted || r.photosFromOfficial) {
+                        applyOfficialPhotosData(r, ProfileSnapshots.list(photos), success);
                         enrichPhotoRoomInfo(r);
                     }
-
-                    publishProgressiveProfile(r, token, firstRenderReleaseAt);
                 }
-            } finally {
-                finishProfileSectionsGroup(r, token, firstRenderReleaseAt, pendingGroups, 4);
-            }
-        });
+            }));
+        }
 
-        // 6) Emblemas: primeira página de 100 pelo HabboDex. O restante é
-        // buscado automaticamente quando o usuário chega ao limite carregado,
-        // exatamente como amigos e amigos removidos.
-        profileSectionsExecutor.execute(() -> {
-            try {
-                sleepCriticalRetry(2);
-                PageResult firstBadges = fetchCriticalBadgesPage(uniqueId, 1, 100, true);
-                if (!isActiveToken(token)) return;
-                if (firstBadges != null && firstBadges.success) {
-                    synchronized (r) {
-                        applyBadgesPage(r, firstBadges, true);
-                        reconcileProfileSources(r);
-                        enrichSelectedBadgesWithOwnership(r);
-                    }
-
-                    publishProgressiveProfile(r, token, firstRenderReleaseAt);
-                }
-            } finally {
-                finishProfileSectionsGroup(r, token, firstRenderReleaseAt, pendingGroups, 5);
-            }
-        });
-
-        if (!restrictedProfile) {
-            // 7) Perfil completo oficial.
+        if (history) addHistoricalProfileJobs(jobs, r, token, id, publicProfile);
+        if (jobs.isEmpty()) return false;
+        int progressStart;
+        int progressEnd = checkAvailability ? 45 : 100;
+        synchronized (profileProgressLock) {
+            if (!isActiveToken(token)) return false;
+            profileSectionsInProgress = true;
+            profileProgressFinishing = false;
+            progressStart = inlineProgressPct = Math.max(20, inlineProgressPct);
+            inlineProgressMessage = t(jobs.get(0).label);
+            profileSectionTaskCount = jobs.size();
+            profilePendingSectionLabels.clear();
+            for (int i = 0; i < jobs.size(); i++) profilePendingSectionLabels.put(i, jobs.get(i).label);
+        }
+        postProfileProgress(token, inlineProgressPct);
+        uiHandler.post(this::updateFloatingProfileProgressIndicators);
+        AtomicInteger pending = new AtomicInteger(jobs.size());
+        for (int i = 0; i < jobs.size(); i++) {
+            int position = i;
+            ProfileSectionLoad job = jobs.get(i);
             profileSectionsExecutor.execute(() -> {
                 try {
-                    JSONObject official = awaitFutureValue(officialProfileFuture);
-                    if (!isActiveToken(token)) return;
-                    synchronized (r) {
-                        r.officialProfileAttempted = true;
-                        if (official != null) applyOfficialProfileData(r, official);
-                        reconcileProfileSources(r);
-                        // A lista completa de emblemas já é oficial; enriquece os
-                        // selecionados uma única vez, evitando varrer milhares de
-                        // emblemas a cada atualização progressiva do perfil.
-                        enrichSelectedBadgesWithOwnership(r);
-                        enrichPhotoRoomInfo(r);
-                    }
-
-                    publishProgressiveProfile(r, token, firstRenderReleaseAt);
+                    if (isActiveToken(token)) job.fetch.run();
+                } catch (RuntimeException error) {
+                    AppDiagnostics.failure("profile_section", error);
                 } finally {
-                    finishProfileSectionsGroup(r, token, firstRenderReleaseAt, pendingGroups, 6);
+                    finishProfileSectionsGroup(r, token, firstRenderReleaseAt, pending, position,
+                            progressStart, progressEnd);
                 }
             });
+        }
+        return true;
+    }
 
-            // 8) Grupos do HabboDex: a rota dedicada contém o campo `owner`.
-            // Somente esse valor é usado para distinguir Criador de Administrador.
-            // A lista oficial continua apenas como fonte dos demais metadados.
-            profileSectionsExecutor.execute(() -> {
-                try {
-                    sleepCriticalRetry(1);
-                    PageResult dexGroups = fetchHabbodexPages(
-                            uniqueId,
-                            "groups",
-                            "groups",
-                            25
-                    );
-                    if (!isActiveToken(token)) return;
-                    if (dexGroups != null && dexGroups.success) {
-                        markHabbodexGroupOwnership(dexGroups.items);
-                        synchronized (r) {
-                            putComplementSectionLocked(r, "groups", dexGroups.items);
-                            reconcileProfileSources(r);
-                        }
+    private ProfileResult createOfficialFallback(ProfileResult source) {
+        ProfileResult official = new ProfileResult();
+        official.officialOnly = true;
+        official.searchToken = source.searchToken;
+        official.searchedNick = source.searchedNick;
+        official.uniqueId = source.uniqueId;
+        official.hotelKey = source.hotelKey;
+        official.name = source.searchedNick.isEmpty() ? source.uniqueId : source.searchedNick;
+        official.figure = "hd-180-1";
+        official.habboPublic = copyJsonObject(source.habboPublic);
+        if (official.habboPublic != null) {
+            applyOfficialProfileData(official, official.habboPublic);
+            official.selectedBadges = extractList(official.habboPublic, "selectedBadges");
+            official.officialProfile = null;
+            official.online = optBoolAny(official.habboPublic, false, "online", "isOnline");
+            normalizeProfileState(official);
+        }
+        return official;
+    }
 
-                        publishProgressiveProfile(r, token, firstRenderReleaseAt);
-                    }
-                } finally {
-                    finishProfileSectionsGroup(r, token, firstRenderReleaseAt, pendingGroups, 7);
-                }
-            });
-
-            // HabboDex é a fonte principal; a API oficial é usada somente como reserva.
-            profileSectionsExecutor.execute(() -> {
-                try {
-                    PageResult archived = fetchPage(uniqueId, "photos", "photos", 1, 100);
-                    if (!isActiveToken(token)) return;
-                    if (archived.success) {
-                        synchronized (r) {
-                            r.officialPhotosAttempted = true;
-                            applyArchivedPhotosPage(r, archived, false);
-                            enrichPhotoRoomInfo(r);
-                        }
-                    } else {
-                        ArrayList<JSONObject> official = new ArrayList<>();
-                        boolean success = false;
-                        try { official = fetchOfficialPhotos(uniqueId); success = true; }
-                        catch (Exception ignored) {}
-                        if (!isActiveToken(token)) return;
-                        synchronized (r) {
-                            applyOfficialPhotosData(r, official, success);
-                            reconcileProfileSources(r);
-                            enrichPhotoRoomInfo(r);
-                        }
-                    }
-                    publishProgressiveProfile(r, token, firstRenderReleaseAt);
-                } finally {
-                    finishProfileSectionsGroup(r, token, firstRenderReleaseAt, pendingGroups, 8);
-                }
-            });
-
-        } else {
+    private void addHistoricalProfileJobs(ArrayList<ProfileSectionLoad> jobs, ProfileResult r,
+                                          int token, String id, boolean publicProfile) {
+        FutureTask<JSONObject> archiveProfile = new FutureTask<>(() -> r.habboPublic == null && r.dexProfile != null
+                ? copyJsonObject(r.dexProfile) : fetchDirectHabbodexProfile(id));
+        jobs.add(new ProfileSectionLoad(R.string.loading_names_history, () -> {
+            ProfileSectionPayload names = fetchCriticalPreviousNames(id, r.name, archiveProfile);
+            if (!isActiveToken(token) || names.items.isEmpty()) return;
+            synchronized (r) { putComplementSectionLocked(r, "previousNames", names.items); }
+        }));
+        jobs.add(new ProfileSectionLoad(R.string.loading_styles_friends, () -> {
+            PageResult page = fetchCriticalFriendsPage(id, 1, 100, true);
+            if (!isActiveToken(token) || !page.success || page.items.isEmpty()) return;
             synchronized (r) {
-                r.officialProfileAttempted = true;
-                r.officialPhotosAttempted = true;
-                r.officialPhotosSucceeded = false;
-            }
-
-            // 7) Dados exclusivos de perfil privado: somente a primeira página.
-            profileSectionsExecutor.execute(() -> {
-                try {
-                    JSONObject privateDetails = fetchDirectHabbodexPriorityBatch(
-                            uniqueId,
-                            true,
-                            "rooms,groups,photos"
-                    );
-                    if (!isActiveToken(token) || privateDetails == null) return;
-                    synchronized (r) {
-                        ArrayList<JSONObject> rooms = extractDirectHistoryItems(privateDetails, "rooms");
-                        ArrayList<JSONObject> groups = extractDirectHistoryItems(privateDetails, "groups");
-                        ArrayList<JSONObject> photos = extractDirectHistoryItems(privateDetails, "photos");
-                        markHabbodexGroupOwnership(groups);
-                        putComplementSectionLocked(r, "rooms", rooms);
-                        putComplementSectionLocked(r, "groups", groups);
-                        putComplementSectionLocked(r, "photos", photos);
-                        int remotePhotosTotal = extractBatchSectionTotal(privateDetails, "photos");
-                        r.photosTotal = Math.max(r.photosTotal, remotePhotosTotal);
-                        r.photosRemotePaged = remotePhotosTotal > photos.size() || (remotePhotosTotal <= 0 && photos.size() >= 100);
-                        r.photosRemoteNextPage = r.photosRemotePaged ? 2 : 0;
-                        applyLocalPhotosSource(r, mergePhotoLists(r.allPhotosSource, photos), false);
-                        reconcileProfileSources(r);
-                        enrichPhotoRoomInfo(r);
-                    }
-
-                    publishProgressiveProfile(r, token, firstRenderReleaseAt);
-                } finally {
-                    finishProfileSectionsGroup(r, token, firstRenderReleaseAt, pendingGroups, 6);
+                r.friends = page.items;
+                r.friendsPagedMode = r.friendsDatesReady = true;
+                r.friendsTotal = Math.max(page.total, Math.max(r.friendsTotal, page.items.size()));
+                r.friendsHasMore = page.hasMore || r.friendsTotal > page.items.size();
+                r.friendsNextPage = r.friendsHasMore ? Math.max(2, page.nextPage) : 0;
+                if (!r.friendsTabSelectionTouched) {
+                    r.friendsTabShowingRemoved = false;
+                    r.friendsTabPage = 1;
                 }
-            });
+                reconcileProfileSources(r);
+            }
+        }));
+        jobs.add(new ProfileSectionLoad(R.string.loading_mottos_history, () -> {
+            PageResult page = fetchPage(id, "previous-mottos", "previousMottos", 1, 100);
+            if (!isActiveToken(token) || !page.success) return;
+            synchronized (r) { applyMottoPage(r, page); }
+        }));
+        jobs.add(new ProfileSectionLoad(R.string.loading_looks_history, () -> {
+            PageResult page = fetchPage(id, "previous-styles", "previousStyles", 1, 100);
+            if (!isActiveToken(token) || !page.success) return;
+            synchronized (r) {
+                r.stylesRemotePaged = page.hasMore;
+                r.stylesRemoteNextPage = page.hasMore ? Math.max(2, page.nextPage) : 0;
+                r.stylesTotal = Math.max(r.stylesTotal, page.total);
+                applyLocalStylesSource(r, mergeLists(r.allStylesSource, page.items));
+            }
+        }));
+        jobs.add(new ProfileSectionLoad(R.string.loading_details, () -> {
+            archiveProfile.run();
+            JSONObject payload = awaitFutureValue(archiveProfile);
+            if (!isActiveToken(token) || payload == null) return;
+            synchronized (r) {
+                applyComplementProfileData(r, mergeComplementPayloads(payload, r.dexProfile));
+                reconcileProfileSources(r);
+                enrichPhotoRoomInfo(r);
+            }
+        }));
+        jobs.add(new ProfileSectionLoad(R.string.loading_history, () -> {
+            PageResult page = fetchPage(id, "previous-friends", "previousFriends", 1, 100);
+            if (!isActiveToken(token) || !page.success) return;
+            synchronized (r) {
+                putComplementSectionLocked(r, "previousFriends", page.items);
+                r.removedFriendsTotal = Math.max(page.total, page.items.size());
+                r.removedFriendsHasMore = page.hasMore || r.removedFriendsTotal > page.items.size();
+                r.removedFriendsNextPage = r.removedFriendsHasMore ? Math.max(2, page.nextPage) : 0;
+            }
+        }));
+        jobs.add(new ProfileSectionLoad(R.string.loading_details, () -> {
+            PageResult page = fetchCriticalBadgesPage(id, 1, 100, true);
+            if (!isActiveToken(token) || !page.success || page.items.isEmpty()) return;
+            synchronized (r) {
+                applyBadgesPage(r, page, true);
+                reconcileProfileSources(r);
+                enrichSelectedBadgesWithOwnership(r);
+            }
+        }));
+        if (publicProfile) {
+            jobs.add(new ProfileSectionLoad(R.string.loading_rooms_groups, () -> {
+                PageResult groups = fetchHabbodexPages(id, "groups", "groups", 25);
+                if (!isActiveToken(token) || groups == null || !groups.success) return;
+                markHabbodexGroupOwnership(groups.items);
+                synchronized (r) {
+                    putComplementSectionLocked(r, "groups", groups.items);
+                    reconcileProfileSources(r);
+                }
+            }));
+            jobs.add(new ProfileSectionLoad(R.string.loading_photos, () -> {
+                PageResult photos = fetchPage(id, "photos", "photos", 1, 100);
+                if (!isActiveToken(token) || !photos.success || photos.items.isEmpty()) return;
+                synchronized (r) {
+                    r.officialPhotosAttempted = true;
+                    applyArchivedPhotosPage(r, photos, false);
+                    enrichPhotoRoomInfo(r);
+                }
+            }));
+        } else {
+            jobs.add(new ProfileSectionLoad(R.string.loading_rooms_groups, () -> {
+                JSONObject details = fetchDirectHabbodexPriorityBatch(id, true, "rooms,groups,photos");
+                if (!isActiveToken(token) || details == null) return;
+                synchronized (r) {
+                    ArrayList<JSONObject> groups = extractDirectHistoryItems(details, "groups");
+                    ArrayList<JSONObject> photos = extractDirectHistoryItems(details, "photos");
+                    markHabbodexGroupOwnership(groups);
+                    putComplementSectionLocked(r, "rooms", extractDirectHistoryItems(details, "rooms"));
+                    if (details.has("rooms")) r.roomsTotal = extractBatchSectionTotal(details, "rooms");
+                    putComplementSectionLocked(r, "groups", groups);
+                    putComplementSectionLocked(r, "photos", photos);
+                    r.photosTotal = Math.max(r.photosTotal, extractBatchSectionTotal(details, "photos"));
+                    r.photosRemotePaged = r.photosTotal > photos.size() || (r.photosTotal <= 0 && photos.size() >= 100);
+                    r.photosRemoteNextPage = r.photosRemotePaged ? 2 : 0;
+                    applyLocalPhotosSource(r, mergePhotoLists(r.allPhotosSource, photos), false);
+                    reconcileProfileSources(r);
+                    enrichPhotoRoomInfo(r);
+                }
+            }));
         }
-
-        // Emblemas usam paginação enriquecida quando o complemento responde e
-        // recorrem à coleção oficial completa quando ele está indisponível.
     }
 
     private boolean mayLoadOfficialProfileSections(ProfileResult profile) {
@@ -4824,33 +5290,39 @@ public class MainActivity extends Activity {
     }
 
     private void finishProfileSectionsGroup(
-            ProfileResult source, int token, long firstRenderReleaseAt, AtomicInteger pendingGroups, int completedJob
+            ProfileResult source, int token, long firstRenderReleaseAt, AtomicInteger pendingGroups, int completedJob,
+            int progressStart, int progressEnd
     ) {
-        if (pendingGroups == null || !isActiveToken(token)) return;
-        int remaining = pendingGroups.decrementAndGet();
+        int remaining;
         synchronized (profileProgressLock) {
             if (!isActiveToken(token) || !profileSectionsInProgress) return;
+            remaining = pendingGroups.decrementAndGet();
             int total = Math.max(1, profileSectionTaskCount);
-            int completed = Math.max(0, Math.min(total, total - remaining));
-            inlineProgressPct = Math.max(inlineProgressPct, 20 + Math.round(80f * completed / total));
+            int completed = total - remaining;
+            inlineProgressPct = progressStart + Math.round((progressEnd - progressStart) * (float) completed / total);
             profilePendingSectionLabels.remove(completedJob);
-            int loadingMessage = profilePendingSectionLabels.isEmpty() ? R.string.loading_details
-                    : profilePendingSectionLabels.values().iterator().next();
-            inlineProgressMessage = remaining > 0
-                    ? t(loadingMessage)
-                    : t(R.string.load_complete);
-            if (remaining <= 0) {
+            if (remaining > 0) inlineProgressMessage = t(profilePendingSectionLabels.values().iterator().next());
+        }
+        if (remaining == 0) {
+            // Continue with history before completing the indicator for the official data.
+            if (habbodexAvailable && !source.historyRequested
+                    && startProgressiveProfileLoading(source, token, firstRenderReleaseAt)) return;
+            synchronized (profileProgressLock) {
+                if (!isActiveToken(token)) return;
+                inlineProgressPct = 100;
+                inlineProgressMessage = t(R.string.load_complete);
                 profileSectionsInProgress = false;
                 profileProgressFinishing = true;
             }
         }
-        updateLoadingSkeletonProgress(token, inlineProgressPct);
+        postProfileProgress(token, inlineProgressPct);
         if (!searchInProgress) publishProgressiveProfile(source, token, firstRenderReleaseAt);
         if (remaining <= 0) {
+            uiHandler.post(this::refreshOpenProfileAvailability);
             uiHandler.post(this::openPendingNotificationProfile);
             runOnUiThread(() -> uiHandler.postDelayed(() -> {
                 if (isActiveToken(token) && !searchInProgress && !profileSectionsInProgress) {
-                    maybeShowProfileFeaturesTutorial();
+                    scheduleProfileTutorialCheck();
                     ProfileResult current = activeRenderedProfile;
                     if (current != null && isCurrentProfileResult(current, token)) startSelectedBadgeDateLookup(current, token);
                 }
@@ -5183,26 +5655,10 @@ public class MainActivity extends Activity {
         return tryJson(url);
     }
 
-    private JSONObject fetchDirectHabbodexProfileFresh(String uniqueId) {
-        String cleanId = uniqueId == null ? "" : uniqueId.trim();
-        if (cleanId.isEmpty()) return null;
-        JSONObject profile = extractHabbodexProfilePayload(
-                unwrap(tryJsonFresh(habbodexProfileUrl(cleanId)))
-        );
-        if (profile == null || !isSameProfileId(cleanId, profile)) return null;
-        profile.remove("badges");
-        // selectedBadges é pequeno e útil para trazer Obtido em dos emblemas
-        // selecionados sem baixar a coleção completa.
-        profile.remove("totalBadges");
-        profile.remove("badgeCount");
-        profile.remove("badgesCount");
-        profile.remove("badgesTotal");
-        return profile;
-    }
-
     private ProfileSectionPayload fetchCriticalPreviousNames(
             String uniqueId,
-            String currentName
+            String currentName,
+            FutureTask<JSONObject> archiveProfile
     ) {
         ArrayList<JSONObject> combined = new ArrayList<>();
         String cleanId = uniqueId == null ? "" : uniqueId.trim();
@@ -5216,7 +5672,7 @@ public class MainActivity extends Activity {
 
         // Resposta vazia pode ser transitória. A primeira tentativa pode usar o cache;
         // as seguintes são obrigatoriamente frescas para não repetir um vazio cacheado.
-        for (int attempt = 0; attempt < 3 && combined.isEmpty(); attempt++) {
+        for (int attempt = 0; attempt < 2 && habbodexAvailable && combined.isEmpty(); attempt++) {
             JSONObject response = unwrap(attempt == 0 ? tryJson(listUrl) : tryJsonFresh(listUrl));
             if (response != null) {
                 receivedAnyValidResponse = true;
@@ -5224,13 +5680,14 @@ public class MainActivity extends Activity {
                 combined = mergeListsEnrichingPrimary(combined, items, true);
                 if (!combined.isEmpty()) break;
             }
-            if (attempt < 2) sleepCriticalRetry(attempt);
+            if (attempt == 0 && habbodexAvailable) sleepCriticalRetry(attempt);
         }
 
         // O perfil completo costuma conter previousNames mesmo quando a rota dedicada
         // responde [] temporariamente.
-        if (combined.isEmpty()) {
-            JSONObject profile = fetchDirectHabbodexProfileFresh(cleanId);
+        if (combined.isEmpty() && habbodexAvailable) {
+            archiveProfile.run();
+            JSONObject profile = awaitFutureValue(archiveProfile);
             if (profile != null) {
                 receivedAnyValidResponse = true;
                 combined = mergeListsEnrichingPrimary(
@@ -5242,7 +5699,7 @@ public class MainActivity extends Activity {
         }
 
         // Último caminho independente: busca por nick com includePreviousNames=true.
-        if (combined.isEmpty() && !cleanName.isEmpty()) {
+        if (combined.isEmpty() && habbodexAvailable && !cleanName.isEmpty()) {
             String suggestUrl = habbodexSuggestUrl(cleanName, currentHotelKey);
             JSONObject suggest = unwrap(tryJsonFresh(suggestUrl));
             if (suggest != null) {
@@ -5458,7 +5915,7 @@ public class MainActivity extends Activity {
                 return;
             }
             final ProfileResult snapshot;
-            synchronized (pending) { snapshot = copyProfileResult(pending); }
+            synchronized (pending) { snapshot = copyProfileForDisplay(pending); }
             runOnUiThread(() -> {
                 final boolean newer;
                 synchronized (progressiveRenderLock) {
@@ -5470,7 +5927,7 @@ public class MainActivity extends Activity {
                 if (isActiveToken(pendingToken) && !searchInProgress && activeRenderedProfile != null
                         && sameProfile(activeRenderedProfile, snapshot)
                         && normalizeHotelKey(activeRenderedProfile.hotelKey).equals(normalizeHotelKey(snapshot.hotelKey))) {
-                    renderProfile(snapshot);
+                    renderProfile(snapshot, null, true);
                 }
                 if (newer) {
                     ProfileResult latest; int latestToken;
@@ -5487,6 +5944,7 @@ public class MainActivity extends Activity {
         r.banned = false;
         JSONObject user = profile.optJSONObject("user");
         JSONObject identity = user != null ? user : profile;
+        r.online = optBoolAny(identity, r.online, "online", "isOnline");
 
         String value = firstText(
                 identity, "uniqueId", "habboUniqueId", "id", "habboId"
@@ -5639,6 +6097,7 @@ public class MainActivity extends Activity {
                 r.rooms = official.has("rooms")
                         ? mergeListsEnrichingPrimary(officialRooms, complementRooms, false)
                         : new ArrayList<>(complementRooms);
+                if (official.has("rooms")) r.roomsTotal = officialRooms.size();
                 r.groups = official.has("groups")
                         ? mergeGroupsEnrichingHabbodex(officialGroups, complementGroups, false)
                         : new ArrayList<>(complementGroups);
@@ -5812,15 +6271,31 @@ public class MainActivity extends Activity {
             if (list == null) continue;
             for (JSONObject item : list) {
                 if (item == null) continue;
-                String mission = firstText(item, "text", "motto", "mission");
+                String mission = mottoHistoryText(item);
+                if (mission.isEmpty()) continue;
                 String date = firstText(item, "changedAt", "date", "createdAt", "creationTime", "time");
-                String key = mission.isEmpty() && date.isEmpty() ? item.toString() : mission + "\u001f" + date;
+                String key = mission + "\u001f" + date;
                 JSONObject existing = records.get(key);
                 if (existing == null) records.put(key, item);
                 else fillMissingJsonFields(existing, item);
             }
         }
         return new ArrayList<>(records.values());
+    }
+
+    private String mottoHistoryText(JSONObject item) {
+        for (String key : new String[]{"text", "motto", "mission"}) {
+            String mission = firstText(item, key);
+            if (mission.codePoints().anyMatch(code -> !Character.isWhitespace(code) && !Character.isSpaceChar(code)
+                    && !Character.isISOControl(code) && Character.getType(code) != Character.FORMAT)) return mission;
+        }
+        return "";
+    }
+
+    private void applyMottoPage(ProfileResult profile, PageResult page) {
+        profile.previousMottos = mergeMottoLists(profile.previousMottos, page.items);
+        profile.mottosHasMore = page.hasMore;
+        profile.mottosNextPage = page.nextPage;
     }
 
     private ArrayList<JSONObject> mergePagedHistoryLists(String key, ArrayList<JSONObject> first, ArrayList<JSONObject> second) {
@@ -5843,21 +6318,11 @@ public class MainActivity extends Activity {
         profile.photosNextPage = profile.photosHasMore ? end / PAGE_CHUNK + 1 : 0;
     }
 
-    private void updateProfileSectionLabel(int token, int job, int label) {
-        synchronized (profileProgressLock) {
-            if (!isActiveToken(token) || !profilePendingSectionLabels.containsKey(job)) return;
-            profilePendingSectionLabels.put(job, label);
-            inlineProgressMessage = t(profilePendingSectionLabels.values().iterator().next());
-        }
-        updateLoadingSkeletonProgress(token, inlineProgressPct);
-    }
-
     private void syncMottosPaginationToRendered(ProfileResult source) {
         ProfileResult displayed = activeRenderedProfile;
         if (source == null || displayed == null || source == displayed || !sameProfile(source, displayed)) return;
         synchronized (source) {
             displayed.previousMottos = ProfileSnapshots.list(source.previousMottos);
-            displayed.mottosTotal = source.mottosTotal;
             displayed.mottosNextPage = source.mottosNextPage;
             displayed.mottosHasMore = source.mottosHasMore;
             displayed.mottosLoading = source.mottosLoading;
@@ -5866,27 +6331,30 @@ public class MainActivity extends Activity {
     }
 
     private void loadMoreMottos(ProfileResult rendered) {
+        if (!habbodexAvailable || !appInForeground || rendered.officialOnly) return;
         ProfileResult source = livePaginationProfile(rendered);
         final int token = boundProfileToken(rendered);
-        if (source == null || !isCurrentProfileResult(source, token) || !source.mottosHasMore || source.mottosLoading
+        if (source == null || !isCurrentProfileResult(source, token) || source.mottosNextPage <= 0 || source.mottosLoading
                 || SystemClock.elapsedRealtime() < source.mottosRetryAfterMs) return;
         source.mottosLoading = true;
         syncMottosPaginationToRendered(source);
+        final int pageNumber = source.mottosNextPage;
         profileRequestsExecutor.execute(() -> {
             try {
-                PageResult next = fetchHistoryRemoteChunk(source.uniqueId, "previous-mottos", "previousMottos",
-                        Math.max(1, source.mottosNextPage), source.previousMottos, source.mottosTotal, PAGE_CHUNK);
+                PageResult next = fetchPage(source.uniqueId, "previous-mottos", "previousMottos", pageNumber, 100);
                 if (!isCurrentProfileResult(source, token)) return;
                 synchronized (source) {
                     if (!next.success) { source.mottosRetryAfterMs = SystemClock.elapsedRealtime() + HORIZONTAL_AUTO_LOAD_RETRY_BACKOFF_MS; return; }
-                    source.previousMottos = mergeMottoLists(source.previousMottos, next.items);
-                    source.mottosTotal = Math.max(source.previousMottos.size(), next.total);
-                    source.mottosHasMore = next.hasMore;
-                    source.mottosNextPage = next.hasMore ? Math.max(next.page + 1, next.nextPage) : 0;
+                    applyMottoPage(source, next);
                 }
             } finally {
                 source.mottosLoading = false;
-                runOnUiThread(() -> { if (isCurrentProfileResult(source, token)) { syncMottosPaginationToRendered(source); renderProfile(activeRenderedProfile); } });
+                runOnUiThread(() -> {
+                    if (isCurrentProfileResult(source, token)) {
+                        syncMottosPaginationToRendered(source);
+                        renderProfile(activeRenderedProfile);
+                    }
+                });
             }
         });
     }
@@ -6216,7 +6684,8 @@ public class MainActivity extends Activity {
     }
 
     private void startSelectedBadgeDateLookup(ProfileResult r, int token) {
-        if (r == null || r.uniqueId == null || r.uniqueId.trim().isEmpty()
+        if (!habbodexAvailable || r == null || r.officialOnly) return;
+        if (r.uniqueId == null || r.uniqueId.trim().isEmpty()
                 || !isCurrentProfileResult(r, token)) return;
         synchronized (r) {
             enrichSelectedBadgesWithOwnership(r);
@@ -6449,7 +6918,10 @@ public class MainActivity extends Activity {
         out.total = 0;
         try {
             if (pageData == null || pageData.has("error") || (pageData.has("ok") && !pageData.optBoolean("ok", true))) return out;
-            if (findListArrayDeep(pageData, primaryKey, 0) == null) return out;
+            if (findListArrayDeep(pageData, primaryKey, 0) == null) {
+                out.success = "previousMottos".equals(primaryKey) && pageData.optInt("total", -1) == 0;
+                return out;
+            }
             out.success = true;
             out.items = extractList(pageData, primaryKey);
             if (out.items.isEmpty() && "previousFriends".equals(primaryKey)) {
@@ -6660,7 +7132,7 @@ public class MainActivity extends Activity {
                 && normalizeHotelKey(source.hotelKey).equals(
                         normalizeHotelKey(rendered.hotelKey)
                 )) {
-            return source;
+            return rendered.officialOnly && source.officialFallback != null ? source.officialFallback : source;
         }
         return rendered;
     }
@@ -6668,7 +7140,7 @@ public class MainActivity extends Activity {
     private void syncPhotosPaginationToRendered(ProfileResult source) {
         ProfileResult rendered = activeRenderedProfile;
         if (source == null || rendered == null || source == rendered
-                || !sameProfile(source, rendered)) return;
+                || source.officialOnly != rendered.officialOnly || !sameProfile(source, rendered)) return;
         ArrayList<JSONObject> photos;
         ArrayList<JSONObject> allPhotos;
         int nextPage;
@@ -6795,11 +7267,7 @@ public class MainActivity extends Activity {
         holderParams.rightMargin = dp(10);
         row.addView(holder, holderParams);
 
-        ProgressBar spinner = new ProgressBar(
-                this,
-                null,
-                android.R.attr.progressBarStyleSmall
-        );
+        ProgressBar spinner = loadingSpinner(android.R.attr.progressBarStyleSmall);
         if (Build.VERSION.SDK_INT >= 21) {
             spinner.setIndeterminateTintList(ColorStateList.valueOf(purple));
         }
@@ -6833,7 +7301,7 @@ public class MainActivity extends Activity {
         if (row != null) appendPhotoCarouselItems(row, rendered.photos);
         updateHorizontalCarouselTitle(
                 TAG_PHOTOS_CAROUSEL_TITLE,
-                t(R.string.user_photos),
+                t(R.string.photos),
                 rendered.photos.size(),
                 rendered.photosTotal
         );
@@ -7065,7 +7533,10 @@ public class MainActivity extends Activity {
             int remaining = content.getWidth() - carousel.getScrollX() - viewportWidth;
             if (remaining <= dp(HORIZONTAL_AUTO_LOAD_THRESHOLD_DP)) loadMore.run();
         };
-        carousel.setOnScrollChangeListener((view, scrollX, scrollY, oldScrollX, oldScrollY) -> check.run());
+        carousel.setOnScrollChangeListener((view, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+            check.run();
+            if (content == profilePhotoTutorialRow) scheduleProfileTutorialCheck();
+        });
         carousel.post(check);
     }
 
@@ -7088,7 +7559,18 @@ public class MainActivity extends Activity {
     }
 
     private void renderProfile(ProfileResult incoming) {
+        renderProfile(incoming, null, false);
+    }
+
+    private void renderProfile(ProfileResult incoming, JSONObject restoredCollections, boolean progressive) {
         if (incoming == null || !isActiveToken(boundProfileToken(incoming))) return;
+        if (incoming.officialOnly == habbodexAvailable) {
+            refreshOpenProfileAvailability();
+            return;
+        }
+        View focused = getCurrentFocus();
+        Object focusedTag = focused instanceof EditText ? focused.getTag() : null;
+        int cursor = focused instanceof EditText ? ((EditText) focused).getSelectionEnd() : -1;
         String hotel = normalizeHotelKey(incoming.hotelKey);
         if (!hotel.isEmpty() && !hotel.equals(currentHotelKey)) {
             currentHotelKey = hotel;
@@ -7097,20 +7579,33 @@ public class MainActivity extends Activity {
         normalizeProfileState(incoming);
         String key = activeSearchToken + ":" + profileIdentityKey(incoming.hotelKey, incoming.uniqueId, incoming.name);
         boolean reuse = profileSectionsView != null && profileSectionsView.owns(resultWrap) && key.equals(renderedSectionsKey);
+        boolean animateSections = appInForeground && animationsEnabled()
+                && (reuse || (pendingProfileRestore == null && incoming != activeRenderedProfile));
         if (reuse) {
             photosScrollX = readCarouselScrollX(TAG_PHOTOS_CAROUSEL_ROW, photosScrollX);
             stylesScrollX = readCarouselScrollX(TAG_STYLES_CAROUSEL_ROW, stylesScrollX);
+            if (profileCollections != null) {
+                profileCollections.deletedPhotosScrollX = readCarouselScrollX(
+                        TAG_DELETED_PHOTOS_ROW, profileCollections.deletedPhotosScrollX);
+            }
         }
         if (reuse && activeRenderedProfile != null) {
             if (!ProfileStateMerger.update(activeRenderedProfile, incoming)) return;
         } else activeRenderedProfile = incoming;
         final ProfileResult r = activeRenderedProfile;
+        if (profileCollections == null || !key.equals(profileCollections.key)) {
+            profileCollections = new ProfileCollections(key, r);
+            if (restoredCollections != null) profileCollections.restoreFromResume(restoredCollections);
+        }
+        profileCollections.profile = r;
         ProfileResult photosState = livePaginationProfile(r);
         if (photosState != r && isCurrentProfileResult(photosState, boundProfileToken(photosState))) {
             // A queued snapshot can predate photo pages loaded while the profile was updating.
             syncPhotosPaginationToRendered(photosState);
-            syncStylesPaginationToRendered(photosState);
-            syncMottosPaginationToRendered(photosState);
+            if (!r.officialOnly) {
+                syncStylesPaginationToRendered(photosState);
+                syncMottosPaginationToRendered(photosState);
+            }
         }
         if (pendingProfileRestore != null && pendingProfileRestore.matches(r)) {
             pendingProfileRestore.apply(r);
@@ -7118,89 +7613,102 @@ public class MainActivity extends Activity {
             stylesScrollX = pendingProfileRestore.stylesX;
         }
         if (!reuse) {
-            profileSectionsView = new ProfileSectionsView(resultWrap);
+            profileSectionsView = new ProfileSectionsView(resultWrap, motion);
             renderedSectionsKey = key;
-            profilePrimaryProgressAnchor = null;
             profileFriendTutorialTarget = null;
+            profilePhotoTutorialRow = null;
+            profileSelectedBadgeTutorialRow = null;
+            profileGridBadgeTutorialRows.clear();
         }
+        if (r.officialOnly) r.friendsTabShowingRemoved = false;
         ProfileSectionsView.Anchor anchor = reuse ? profileSectionsView.anchor(mainScroll) : null;
-        startScreenVisible = false;
+        setStartScreenVisible(false);
         currentProfilePrivate = r.privateProfile || r.banned;
         updateSelectedHotelHeaderFlag();
 
         rememberOpenedProfile(r);
-        if (!searchInProgress) setLoading(false, "");
         final boolean unavailable = !profileSectionsInProgress && isHabbodexTemporarilyUnavailable();
         final boolean restricted = r.privateProfile || r.banned;
+        final boolean hasProfileId = !r.uniqueId.trim().isEmpty();
         final String theme = ":" + lightTheme + ":" + currentProfilePrivate + ":" + appearanceSignature();
-        profileSectionsView.beginUpdate();
+        final String dataMode = ":" + r.officialOnly + theme;
+        profileSectionsView.beginUpdate(animateSections, progressive);
         try {
-        final boolean showProgress = (profileSectionsInProgress || profileProgressFinishing)
-                && inlineProgressMessage != null && !inlineProgressMessage.isEmpty();
-        renderProfileSection("progress", showProgress + theme, () -> {
-            profilePrimaryProgressAnchor = null;
-            if (showProgress) {
-                LinearLayout progressCard = loadingProgressCard(inlineProgressMessage, inlineProgressPct);
-                profilePrimaryProgressAnchor = progressCard;
-                progressCard.post(this::updateFloatingProfileProgressIndicators);
-                resultWrap.addView(progressCard, lp(-1, -2, 0, 0, 0, 12));
-            }
-        });
         renderProfileSection("header", r.name + ":" + r.figure + ":" + r.motto + ":" + r.banned
                 + theme, () -> renderProfileHeader(r));
-        renderProfileSection("selected", recordsSignature(r.selectedBadges) + theme, () -> {
+        renderProfileSection("selected", recordsSignature(r.selectedBadges) + theme, r.selectedBadges.size(), () -> {
             selectedBadgesLiveHost = null;
             selectedBadgesLiveToken = 0;
             addSelectedBadges(r.selectedBadges);
         });
-        renderProfileSection("names", recordsSignature(r.previousNames) + theme, () -> addPreviousNames(r.previousNames));
-        renderProfileSection("mottos", recordsSignature(r.previousMottos) + ":" + r.mottosHasMore + ":" + r.mottosLoading + ":" + r.mottosTotal + theme, () -> addPreviousMottos(r, r.previousMottos));
-        renderProfileSection("styles", recordsSignature(r.previousStyles) + ":" + r.stylesHasMore + ":" + r.stylesLoading + ":" + r.stylesTotal + theme, () -> {
+        renderProfileSection("names", recordsSignature(r.previousNames) + dataMode, r.previousNames.size(), () -> {
+            if (ProfileSectionPolicy.visible(r, "names")) addPreviousNames(r.previousNames);
+        });
+        renderProfileSection("mottos", recordsSignature(r.previousMottos) + ":" + r.mottosHasMore + dataMode,
+                r.previousMottos.size(), () -> {
+            if (ProfileSectionPolicy.visible(r, "mottos")) addPreviousMottos(r);
+        });
+        renderProfileSection("styles", recordsSignature(r.previousStyles) + ":" + r.stylesHasMore + ":" + r.stylesLoading + ":" + r.stylesTotal + dataMode,
+                r.previousStyles.size(), () -> {
             if (ProfileSectionPolicy.visible(r, "styles") && (!r.previousStyles.isEmpty() || r.stylesHasMore || r.stylesLoading)) addPreviousStyles(r);
         });
-        renderProfileSection("photos", recordsSignature(r.photos) + ":" + r.photosHasMore + ":" + r.photosLoading + ":" + r.photosTotal + ":" + unavailable + theme, () -> {
-            if (ProfileSectionPolicy.visible(r, "photos") && (!r.photos.isEmpty() || r.photosHasMore || r.photosLoading)) addPhotos(r);
-        });
+        renderProfilePhotos(r, dataMode);
         renderProfileSection("stats", r.online + ":" + r.lastAccess + ":" + r.memberSince + ":" + r.starGems + ":" + r.level
                 + ":" + profileLevelPercent(r) + theme, () -> addStats(r));
         renderProfileSection("friends", recordsSignature(r.friends) + ":" + recordsSignature(r.oldFriends)
                 + ":" + r.friendsTotal + ":" + r.removedFriendsTotal + ":" + r.friendsDatesReady
                 + ":" + r.friendsLoading + ":" + r.removedFriendsLoading + ":" + r.removedFriendsDataAvailable
-                + ":" + r.friendsLoadFailed + ":" + r.removedFriendsLoadFailed + ":" + r.friendsHasMore + ":" + r.removedFriendsHasMore + ":" + profileSectionsInProgress
-                + ":" + unavailable + theme, () -> {
+                + ":" + r.friendsLoadFailed + ":" + r.removedFriendsLoadFailed + ":" + r.friendsHasMore + ":" + r.removedFriendsHasMore
+                + ":" + (r.friends.isEmpty() && profileSectionsInProgress) + ":" + unavailable + dataMode,
+                r.friends.size() + r.oldFriends.size(), () -> {
             if (!ProfileSectionPolicy.visible(r, "friends")) return;
-            if (r.friendsDatesReady || !r.oldFriends.isEmpty() || r.removedFriendsLoading) addFriendsTabs(r);
+            if (hasProfileId || r.friendsDatesReady || !r.oldFriends.isEmpty() || r.removedFriendsLoading) addFriendsTabs(r);
             else if (unavailable && !restricted) addUnavailableSection(R.string.friends);
         });
-        renderProfileSection("rooms", recordsSignature(r.rooms) + ":" + unavailable + theme, () -> {
-            if (ProfileSectionPolicy.visible(r, "rooms") && !r.rooms.isEmpty()) addRoomsTabs(r.rooms);
+        renderProfileSection("rooms", recordsSignature(r.rooms) + ":" + r.roomsTotal + ":"
+                + (r.rooms.isEmpty() && r.officialProfileAttempted) + dataMode, r.rooms.size(), () -> {
+            if (ProfileSectionPolicy.visible(r, "rooms") && (hasProfileId || !r.rooms.isEmpty())) addRoomsTabs(r);
         });
-        renderProfileSection("groups", recordsSignature(r.groups) + ":" + unavailable + theme, () -> {
+        renderProfileSection("groups", recordsSignature(r.groups) + theme, r.groups.size(), () -> {
             if (ProfileSectionPolicy.visible(r, "groups") && !r.groups.isEmpty()) addGroups(r.groups);
         });
+        boolean hasBadges = !r.badgesWithAchievements.isEmpty() || !r.badges.isEmpty();
         renderProfileSection("badges", recordsSignature(r.badgesWithAchievements) + ":" + recordsSignature(r.badges)
                 + ":" + r.badgesLoadFailed + ":" + r.badgesTotal + ":" + r.badgesHasMore + ":" + r.badgesLoading + ":" + r.badgesPagedMode + ":" + profileSectionsInProgress
-                + ":" + unavailable + theme, () -> {
+                + ":" + unavailable + dataMode, Math.max(r.badgesWithAchievements.size(), r.badges.size()), () -> {
             if (!ProfileSectionPolicy.visible(r, "badges")) return;
-            boolean hasBadges = !r.badgesWithAchievements.isEmpty() || !r.badges.isEmpty();
             boolean known = r.officialProfile != null && hasNamedListDeep(r.officialProfile, "badges");
-            if (hasBadges || r.badgesLoading || (profileSectionsInProgress && !r.badgesLoadFailed) || !unavailable) addBadgesSection(r);
+            if (hasProfileId || hasBadges || r.badgesLoading || (profileSectionsInProgress && !r.badgesLoadFailed) || !unavailable) addBadgesSection(r);
             else if (!known) addUnavailableSection(R.string.badges);
         });
         } finally {
             r.recordSignatures.clear();
             profileSectionsView.endUpdate();
         }
-        updateLoadingSkeletonProgress(activeSearchToken, inlineProgressPct);
+        if (focusedTag instanceof Integer && (focusedTag.equals(R.string.profile_friend_search_hint)
+                || focusedTag.equals(R.string.profile_badge_search_hint)) && !focused.isAttachedToWindow()) {
+            EditText replacement = resultWrap.findViewWithTag(focusedTag);
+            if (replacement != null && replacement.requestFocus()) {
+                replacement.setSelection(Math.max(0, Math.min(cursor, replacement.length())));
+            }
+        }
         updateFloatingProfileProgressIndicators();
         friendPresence.requestSoon();
-        if (anchor != null && mainScroll != null) anchor.restore(mainScroll);
+        if (anchor != null && mainScroll != null && !profilePagePositionScheduled(mainScroll)) {
+            anchor.restore(mainScroll);
+        }
         applyRestoredProfilePosition(r);
+        scheduleProfileTutorialCheck();
         if (activePhotoViewer != null) activePhotoViewer.onPhotosChanged();
+        if (!isProfileLoading() && r.mottosHasMore) loadMoreMottos(r);
     }
 
     private void renderProfileSection(String key, String signature, Runnable build) {
-        profileSectionsView.render(key, signature, target -> {
+        renderProfileSection(key, signature, 1, build);
+    }
+
+    private void renderProfileSection(String key, String signature, int itemCount, Runnable build) {
+        profileSectionsView.render(key, signature, itemCount, target -> {
             LinearLayout root = resultWrap;
             resultWrap = target;
             try { build.run(); } finally { resultWrap = root; }
@@ -7283,15 +7791,20 @@ public class MainActivity extends Activity {
 
 
     private LinearLayout profileBadge(String label, String icon, int color) {
+        boolean banned = "ban".equals(icon);
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER);
+        row.setBaselineAligned(false);
         row.setPadding(dp(8), dp(5), dp(10), dp(5));
-        row.setBackground(round(adjustAlpha(color, 0.32f), dp(999), adjustAlpha(color, 0.55f), 1));
+        row.setBackground(banned ? round(color, dp(999), Color.TRANSPARENT, 0)
+                : round(adjustAlpha(color, 0.32f), dp(999), adjustAlpha(color, 0.55f), 1));
         View badgeIcon = new IconView(this, icon);
-        row.addView(badgeIcon, new LinearLayout.LayoutParams(dp(14), dp(14)));
-        TextView tv = text(label, 13, Color.WHITE, true);
-        tv.setTextColor(Color.WHITE);
+        int iconSize = dp(banned ? 16 : 14);
+        row.addView(badgeIcon, new LinearLayout.LayoutParams(iconSize, iconSize));
+        int labelColor = banned ? Color.BLACK : Color.WHITE;
+        TextView tv = text(label, 13, labelColor, true);
+        tv.setTextColor(labelColor);
         LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(-2, -2); tp.leftMargin = dp(6);
         row.addView(tv, tp);
         return row;
@@ -7464,26 +7977,62 @@ public class MainActivity extends Activity {
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
         row.setPadding(dp(14), dp(9), dp(14), dp(9));
-        LinearLayout.LayoutParams rp = lp(-1, dp(compactUi ? 48 : 60), 0, 0, 0, 0);
+        row.setMinimumHeight(dp(compactUi ? 48 : 60));
+        LinearLayout.LayoutParams rp = lp(-1, -2, 0, 0, 0, 0);
         row.setLayoutParams(rp);
         if ("status".equals(icon) || "status_online".equals(icon) || "status_offline".equals(icon)) {
             ImageView iv = new ImageView(this);
             iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
             row.addView(iv, new LinearLayout.LayoutParams(dp(20), dp(20)));
             boolean onlineStatusIcon = "status_online".equals(icon) || (value != null && value.trim().equalsIgnoreCase(t(R.string.online)));
-            Glide.with(this).asGif().load(onlineStatusIcon ? R.drawable.online : R.drawable.offline).into(iv);
+            loadPresenceIndicator(iv, onlineStatusIcon);
         } else {
             IconView iv = new IconView(this, icon);
             row.addView(iv, new LinearLayout.LayoutParams(dp(18), dp(18)));
         }
         LinearLayout texts = new LinearLayout(this); texts.setOrientation(LinearLayout.VERTICAL);
         LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, -2, 1); tp.leftMargin = dp(9); row.addView(texts, tp);
-        texts.addView(text(label, 11, Color.argb(190,255,255,255), false));
-        texts.addView(text(value == null || value.isEmpty() || "null".equalsIgnoreCase(value) ? "" : value, 14, Color.WHITE, true));
+        TextView labelView = text(label, 11, themeMutedColor(), false);
+        labelView.setIncludeFontPadding(true);
+        texts.addView(labelView);
+        TextView valueView = text(value == null || value.isEmpty() || "null".equalsIgnoreCase(value) ? "" : value,
+                14, primaryTextColor(), true);
+        valueView.setIncludeFontPadding(true);
+        texts.addView(valueView);
         if (tooltip != null && !tooltip.trim().isEmpty() && !"—".equals(tooltip.trim())) {
             row.setOnClickListener(v -> toast(tooltip));
         }
         return row;
+    }
+
+    private void loadPresenceIndicator(ImageView image, boolean online) {
+        presenceIndicators.put(image, online);
+        // The green channel separates the core and pulse of each source GIF.
+        int sourceCore = online ? 34 : 15;
+        int sourceHalo = online ? 158 : 220;
+        int core = online ? purple : (lightTheme ? 0xff292929 : 0xff777777);
+        int halo = online ? mixColor(purple, Color.WHITE, .55f) : (lightTheme ? 0xff7b7b7b : 0xffaaaaaa);
+        float[] colors = new float[20];
+        colors[18] = 1;
+        for (int channel = 0; channel < 3; channel++) {
+            int shift = (2 - channel) * 8;
+            int coreChannel = (core >> shift) & 255;
+            int haloChannel = (halo >> shift) & 255;
+            float scale = (haloChannel - coreChannel) / (float) (sourceHalo - sourceCore);
+            colors[channel * 5 + 1] = scale;
+            colors[channel * 5 + 4] = coreChannel - scale * sourceCore;
+        }
+        image.setColorFilter(new ColorMatrixColorFilter(colors));
+        int resource = online ? R.drawable.online : R.drawable.offline;
+        if (animationsEnabled()) Glide.with(this).asGif().load(resource).into(image);
+        else Glide.with(this).asBitmap().load(resource).into(image);
+    }
+
+    private void refreshPresenceIndicators() {
+        for (Map.Entry<ImageView, Boolean> indicator : presenceIndicators.entrySet()) {
+            ImageView view = indicator.getKey();
+            if (view != null && view.isAttachedToWindow()) loadPresenceIndicator(view, indicator.getValue());
+        }
     }
 
     private void addSelectedBadges(ArrayList<JSONObject> list) {
@@ -7502,6 +8051,8 @@ public class MainActivity extends Activity {
         hsv.setHorizontalScrollBarEnabled(false);
         hsv.setFillViewport(true);
         LinearLayout row = new LinearLayout(this);
+        profileSelectedBadgeTutorialRow = row;
+        hsv.setOnScrollChangeListener((v, x, y, oldX, oldY) -> scheduleProfileTutorialCheck());
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER);
         row.setMinimumWidth(getResources().getDisplayMetrics().widthPixels - dp(36));
@@ -7531,7 +8082,11 @@ public class MainActivity extends Activity {
                 cell.addView(newBadge, nlp);
             }
             final JSONObject badgeObj = b;
-            cell.setOnClickListener(v -> showBadgeDialog(badgeObj));
+            if (!code.isEmpty()) {
+                String label = firstText(b, "name", "badgeName");
+                cell.setContentDescription(label.isEmpty() ? code : label);
+                cell.setOnClickListener(v -> showBadgeDialog(badgeObj));
+            }
         }
     }
 
@@ -7557,190 +8112,129 @@ public class MainActivity extends Activity {
         sv.addView(inner, new ScrollView.LayoutParams(-1, -2));
         c.addView(sv, lp(-1, dp(Math.min(220, Math.max(64, 68 * Math.min(list.size(), 4)))), 0, 0, 0, 0));
         for (int i=0; i<Math.min(list.size(), 40); i++) {
-            JSONObject o = list.get(i);
-            String n = firstText(o, "name", "oldName", "username");
-            String d = firstText(o, "changedAt", "date", "timestamp", "createdAt");
-            inner.addView(historyItem(n.isEmpty() ? t(R.string.previous_name_fallback) : n, niceDate(d)));
+            inner.addView(previousNameRow(list.get(i)));
         }
     }
 
-    private void addPreviousMottos(ProfileResult profileResult, ArrayList<JSONObject> list) {
-        if (list == null || list.isEmpty()) return;
+    private LinearLayout previousNameRow(JSONObject record) {
+        String name = firstText(record, "name", "oldName", "username");
+        String date = firstText(record, "changedAt", "date", "timestamp", "createdAt");
+        return historyItem(name.isEmpty() ? t(R.string.previous_name_fallback) : name, niceDate(date));
+    }
 
-        ArrayList<JSONObject> valid = new ArrayList<>();
-        for (JSONObject item : list) {
-            String m = firstText(item, "text", "motto", "mission");
-            if (!m.isEmpty()) valid.add(item);
-        }
-        if (valid.isEmpty()) return;
+    private void addPreviousMottos(ProfileResult profile) {
+        List<JSONObject> missions = profile.previousMottos;
+        if (missions.isEmpty()) return;
 
-        LinearLayout c = sectionCard(t(R.string.previous_mottos), Math.max(valid.size(), profileResult == null ? 0 : profileResult.mottosTotal), true);
-        if (profileResult != null && profileResult.mottosLoading) c.addView(centerNote(t(R.string.loading_mottos_history)));
+        LinearLayout card = sectionCard(null, 0, false);
+        TextView title = habboText(t(R.string.previous_mottos), 19, true);
+        title.setTextColor(primaryTextColor());
+        card.addView(title, lp(-1, -2, 0, 0, 0, 12));
+        FrameLayout quote = new FrameLayout(this);
+        card.addView(quote, lp(-1, -2, 0, 0, 0, 6));
 
-        FrameLayout slideHost = new FrameLayout(this);
-        slideHost.setClipChildren(false);
-        slideHost.setClipToPadding(false);
-        c.addView(slideHost, lp(-1, -2, 0, 0, 0, 8));
-
-        HorizontalScrollView dotsScroll = new HorizontalScrollView(this) {
-            @Override
-            protected void onMeasure(int widthMeasureSpec, int heightMeasureSpec) {
-                LinearLayout row = (LinearLayout) getChildAt(0);
-                if (row != null && row.getChildCount() > 0
-                        && MeasureSpec.getMode(widthMeasureSpec) != MeasureSpec.UNSPECIFIED) {
-                    int available = MeasureSpec.getSize(widthMeasureSpec)
-                            - getPaddingLeft() - getPaddingRight()
-                            - row.getPaddingLeft() - row.getPaddingRight();
-                    for (int i = 0; i < row.getChildCount(); i++) {
-                        available -= row.getChildAt(i).getLayoutParams().width;
-                    }
-                    int gap = Math.max(0, Math.min(dp(6), available / row.getChildCount()));
-                    for (int i = 0; i < row.getChildCount(); i++) {
-                        LinearLayout.LayoutParams params = (LinearLayout.LayoutParams)
-                                row.getChildAt(i).getLayoutParams();
-                        params.leftMargin = gap / 2;
-                        params.rightMargin = gap - params.leftMargin;
-                    }
+        int total = missions.size();
+        int pending = profileCollections.pendingMottoIndex;
+        int position = profile.previousMottosSlideIndex;
+        if (pending >= 0 && pending < missions.size()) position = pending;
+        if (position == pending || !profile.mottosHasMore) profileCollections.pendingMottoIndex = -1;
+        int[] index = {Math.max(0, Math.min(position, missions.size() - 1))};
+        int[] direction = {0};
+        Runnable[] draw = new Runnable[1];
+        java.util.function.IntConsumer choose = target -> {
+            if (target < 0 || target == index[0]) return;
+            if (target >= missions.size()) {
+                if (profile.mottosHasMore) {
+                    profileCollections.pendingMottoIndex = target;
+                    loadMoreMottos(profile);
                 }
-                super.onMeasure(widthMeasureSpec, heightMeasureSpec);
+                return;
             }
-
-            @Override
-            protected void onLayout(boolean changed, int left, int top, int right, int bottom) {
-                super.onLayout(changed, left, top, right, bottom);
-                LinearLayout row = (LinearLayout) getChildAt(0);
-                if (row == null) return;
-                int viewport = getWidth() - getPaddingLeft() - getPaddingRight();
-                int maxScroll = Math.max(0, row.getWidth() - viewport);
-                for (int i = 0; i < row.getChildCount(); i++) {
-                    View dot = row.getChildAt(i);
-                    if (!dot.isSelected()) continue;
-                    int target = dot.getLeft() + dot.getWidth() / 2 - viewport / 2;
-                    scrollTo(Math.max(0, Math.min(maxScroll, target)), 0);
-                    break;
-                }
-            }
+            profileCollections.pendingMottoIndex = -1;
+            direction[0] = target > index[0] ? 1 : -1;
+            index[0] = target;
+            draw[0].run();
         };
-        dotsScroll.setHorizontalScrollBarEnabled(false);
-        dotsScroll.setFillViewport(true);
+
         LinearLayout dots = new LinearLayout(this);
-        dots.setOrientation(LinearLayout.HORIZONTAL);
         dots.setGravity(Gravity.CENTER);
-        dots.setPadding(dp(6), dp(2), dp(6), dp(2));
-        dotsScroll.addView(dots, new HorizontalScrollView.LayoutParams(-2, dp(24)));
-        c.addView(dotsScroll, lp(-1, dp(28), 0, 0, 0, 0));
+        card.addView(dots, lp(-1, dp(44), 0, 0, 0, 2));
+        TextView counter = text("", 12, themeMutedColor(), true);
+        counter.setGravity(Gravity.CENTER);
+        counter.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        card.addView(counter, lp(-1, -2, 0, 0, 0, 0));
 
-        int savedIndex = profileResult == null ? 0 : profileResult.previousMottosSlideIndex;
-        final int[] index = {Math.max(0, Math.min(savedIndex, valid.size() - 1))};
-        final int[] animationDirection = {0};
-        final float[] downX = {0f};
-        final float[] downY = {0f};
-        final boolean[] horizontalGesture = {false};
-        Runnable[] render = new Runnable[1];
-
-        render[0] = () -> {
-            if (index[0] < 0) index[0] = 0;
-            if (index[0] >= valid.size()) index[0] = valid.size() - 1;
-            JSONObject item = valid.get(index[0]);
-            String mission = firstText(item, "text", "motto", "mission");
-            String date = niceDate(firstText(item, "changedAt", "date", "timestamp", "createdAt"));
-
-            slideHost.removeAllViews();
-            LinearLayout slide = missionQuoteSlide(mission, date);
-            float enter = animationDirection[0] == 0 ? 0f : dp(26) * animationDirection[0];
-            slide.setAlpha(animationDirection[0] == 0 ? 1f : 0f);
-            slide.setTranslationX(enter);
-            slideHost.addView(slide, new FrameLayout.LayoutParams(-1, -2));
-            if (animationDirection[0] != 0) {
+        draw[0] = () -> {
+            JSONObject mission = missions.get(index[0]);
+            LinearLayout slide = missionQuoteSlide(mottoHistoryText(mission),
+                    niceDate(firstText(mission, "changedAt", "date", "timestamp", "createdAt")));
+            quote.removeAllViews();
+            quote.addView(slide, new FrameLayout.LayoutParams(-1, -2));
+            if (direction[0] != 0 && animationsEnabled()) {
+                slide.setAlpha(.55f);
+                slide.setTranslationX(dp(16) * direction[0]);
                 slide.animate().alpha(1f).translationX(0f).setDuration(180L).start();
             }
+            direction[0] = 0;
 
             dots.removeAllViews();
-            int dotCount = Math.min(24, valid.size());
-            int firstDot = Math.max(0, Math.min(index[0] - dotCount / 2, valid.size() - dotCount));
-            for (int i = firstDot; i < firstDot + dotCount; i++) {
-                final int dotIndex = i;
+            int visible = Math.min(7, total);
+            int first = firstVisibleMottoDot(index[0], total, visible);
+            for (int offset = 0; offset < visible; offset++) {
+                int target = first + offset;
+                boolean selected = target == index[0];
+                FrameLayout tap = new FrameLayout(this);
+                tap.setSelected(selected);
+                tap.setFocusable(true);
+                tap.setContentDescription(tr(R.string.page_of, target + 1, total));
                 View dot = new View(this);
-                boolean active = i == index[0];
-                dot.setSelected(active);
-                dot.setBackground(round(
-                        active ? purple : mixColor(purple, Color.BLACK, .32f),
-                        dp(999),
-                        Color.TRANSPARENT,
-                        0
-                ));
-                int dotSize = active ? dp(9) : dp(7);
-                LinearLayout.LayoutParams dlp = new LinearLayout.LayoutParams(dotSize, dotSize);
-                dlp.leftMargin = dp(3);
-                dlp.rightMargin = dp(3);
-                dot.setLayoutParams(dlp);
-                dot.setOnClickListener(v -> {
-                    if (dotIndex == index[0]) {
-                        if (profileResult != null && dotIndex >= valid.size() - 3) loadMoreMottos(profileResult);
-                        return;
-                    }
-                    animationDirection[0] = dotIndex > index[0] ? 1 : -1;
-                    index[0] = dotIndex;
-                    syncPreviousMottoSlideIndex(profileResult, index[0]);
-                    render[0].run();
-                });
-                dots.addView(dot);
+                dot.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                dot.setBackground(round(selected ? accentTextColor() : adjustAlpha(themeMutedColor(), .62f),
+                        dp(999), Color.TRANSPARENT, 0));
+                tap.addView(dot, new FrameLayout.LayoutParams(dp(selected ? 20 : 7), dp(selected ? 8 : 7), Gravity.CENTER));
+                tap.setOnClickListener(v -> choose.accept(target));
+                dots.addView(tap, new LinearLayout.LayoutParams(0, dp(44), 1));
             }
-            syncPreviousMottoSlideIndex(profileResult, index[0]);
-            animationDirection[0] = 0;
-            if (profileResult != null && profileResult.mottosHasMore && index[0] >= valid.size() - 3) {
-                uiHandler.post(() -> loadMoreMottos(profileResult));
-            }
+            counter.setText(formatCount(index[0] + 1) + " / " + formatCount(total));
+            dots.setVisibility(visible > 1 ? View.VISIBLE : View.GONE);
+            syncPreviousMottoSlideIndex(profile, index[0]);
         };
 
-        slideHost.setOnClickListener(view -> copyMissionText(firstText(valid.get(index[0]), "text", "motto", "mission")));
-        slideHost.setOnTouchListener((view, event) -> {
+        quote.setOnClickListener(v -> copyMissionText(mottoHistoryText(missions.get(index[0]))));
+        float[] gestureStart = new float[2];
+        quote.setOnTouchListener((view, event) -> {
             switch (event.getActionMasked()) {
                 case MotionEvent.ACTION_DOWN:
-                    downX[0] = event.getX();
-                    downY[0] = event.getY();
-                    horizontalGesture[0] = false;
+                    gestureStart[0] = event.getX();
+                    gestureStart[1] = event.getY();
                     return true;
                 case MotionEvent.ACTION_MOVE:
-                    float dx = event.getX() - downX[0];
-                    float dy = event.getY() - downY[0];
-                    if (!horizontalGesture[0] && Math.abs(dx) > dp(10)
-                            && Math.abs(dx) > Math.abs(dy)) {
-                        horizontalGesture[0] = true;
-                        view.getParent().requestDisallowInterceptTouchEvent(true);
-                    }
+                    float moveX = Math.abs(event.getX() - gestureStart[0]);
+                    float moveY = Math.abs(event.getY() - gestureStart[1]);
+                    if (moveX > dp(10) && moveX > moveY) view.getParent().requestDisallowInterceptTouchEvent(true);
                     return true;
                 case MotionEvent.ACTION_UP:
-                case MotionEvent.ACTION_CANCEL:
-                    float totalDx = event.getX() - downX[0];
-                    float totalDy = event.getY() - downY[0];
+                    float dx = event.getX() - gestureStart[0];
+                    float dy = event.getY() - gestureStart[1];
                     view.getParent().requestDisallowInterceptTouchEvent(false);
-                    if (event.getActionMasked() == MotionEvent.ACTION_UP
-                            && Math.abs(totalDx) >= dp(38)
-                            && Math.abs(totalDx) > Math.abs(totalDy) * 1.15f) {
-                        if (totalDx < 0 && index[0] < valid.size() - 1) {
-                            animationDirection[0] = 1;
-                            index[0]++;
-                            render[0].run();
-                        } else if (totalDx > 0 && index[0] > 0) {
-                            animationDirection[0] = -1;
-                            index[0]--;
-                            render[0].run();
-                        } else if (totalDx < 0 && profileResult != null) {
-                            loadMoreMottos(profileResult);
-                        }
-                    } else if (event.getActionMasked() == MotionEvent.ACTION_UP
-                            && Math.abs(totalDx) < dp(10) && Math.abs(totalDy) < dp(10)) {
-                        view.performClick();
-                    }
-                    horizontalGesture[0] = false;
+                    if (Math.abs(dx) >= dp(38) && Math.abs(dx) > Math.abs(dy) * 1.15f) {
+                        choose.accept(index[0] + (dx < 0 ? 1 : -1));
+                    } else if (Math.abs(dx) < dp(10) && Math.abs(dy) < dp(10)) view.performClick();
+                    return true;
+                case MotionEvent.ACTION_CANCEL:
+                    view.getParent().requestDisallowInterceptTouchEvent(false);
                     return true;
                 default:
                     return true;
             }
         });
+        draw[0].run();
+    }
 
-        render[0].run();
+    static int firstVisibleMottoDot(int selected, int selectable, int visible) {
+        // Consecutive windows share their end dots so the adjacent missions stay tappable.
+        int step = Math.max(1, visible - 2);
+        return Math.min(Math.max(0, selected - 1) / step * step, selectable - visible);
     }
 
     private LinearLayout missionQuoteSlide(String mission, String date) {
@@ -7966,27 +8460,27 @@ public class MainActivity extends Activity {
         clothesScroll.addView(clothesContainer, new ScrollView.LayoutParams(-1, -2));
         rootDialog.addView(clothesScroll, lp(-1, dp(390), 0, 0, 0, 14));
 
-        LinearLayout loadingBox = new LinearLayout(this);
-        loadingBox.setOrientation(LinearLayout.HORIZONTAL);
-        loadingBox.setGravity(Gravity.CENTER);
-        ProgressBar clothesSpinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
-        if (Build.VERSION.SDK_INT >= 21) clothesSpinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(purple));
-        loadingBox.addView(clothesSpinner, new LinearLayout.LayoutParams(dp(28), dp(28)));
-        TextView loading = text(t(R.string.loading_clothes), 14, lightTheme ? Color.rgb(33,33,33) : Color.WHITE, false);
-        LinearLayout.LayoutParams ltp = new LinearLayout.LayoutParams(-2, -2);
-        ltp.leftMargin = dp(10);
-        loadingBox.addView(loading, ltp);
-        clothesContainer.addView(loadingBox, lp(-1,-2,0,18,0,18));
+        for (int i = 0; i < 3; i++) {
+            LinearLayout placeholder = suggestionSurface(false, false);
+            placeholder.setContentDescription(t(R.string.loading_clothes));
+            placeholder.addView(skeletonBlock(dp(46), dp(46), dp(12)));
+            LinearLayout labels = new LinearLayout(this);
+            labels.setOrientation(LinearLayout.VERTICAL);
+            labels.addView(skeletonBlock(dp(124), dp(14), dp(7)));
+            labels.addView(skeletonBlock(dp(74), dp(10), dp(5)), lp(dp(74), dp(10), 0, 6, 0, 0));
+            placeholder.addView(labels, lp(-2, -2, 12, 0, 0, 0));
+            clothesContainer.addView(placeholder);
+        }
 
         Button close = new Button(this);
         close.setText(t(R.string.close));
         close.setAllCaps(false);
-        close.setTextColor(accentOnColor());
-        close.setBackground(grad(dp(14), purple2, purple));
+        close.setTextColor(primaryTextColor());
+        close.setBackground(accentButtonBackground(dp(14)));
         rootDialog.addView(close, lp(-1, dp(48), 0, 0, 0, 0));
         close.setOnClickListener(v -> dialog.dismiss());
 
-        showTrackedDialog(dialog);
+        showProfileDetailDialog(dialog, rootDialog);
         Window w = dialog.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
@@ -7997,45 +8491,73 @@ public class MainActivity extends Activity {
             w.setAttributes(params);
         }
 
-        executor.execute(() -> {
+        String hotel = currentHotelKey;
+        Future<?> request = executor.submit(() -> {
             try {
-                final ArrayList<JSONObject> clothes = clothingEntriesForFigure(figure);
-                enrichClothingEntries(clothes, figure);
-                final ArrayList<JSONObject> visibleClothes = new ArrayList<>();
-                for (JSONObject item : clothes) {
-                    if (item != null && !isDefaultClothing(item)) visibleClothes.add(item);
-                }
+                ArrayList<JSONObject> clothes = clothingEntriesForFigure(figure, hotel);
+                clothes.removeIf(this::isDefaultClothing);
                 runOnUiThread(() -> {
                     if (activityDestroyed || !dialog.isShowing()) return;
                     clothesContainer.removeAllViews();
-                    if (visibleClothes.isEmpty()) {
+                    if (clothes.isEmpty()) {
                         clothesContainer.addView(mottoItem(t(R.string.no_clothes_found), ""));
                         return;
                     }
-                    for (int i=0; i<visibleClothes.size(); i++) {
-                        clothesContainer.addView(clothingRow(visibleClothes.get(i)));
-                    }
+                    for (JSONObject item : clothes) clothesContainer.addView(clothingRow(item));
+                    motion.show(clothesContainer, .14f, 14, 0L);
                 });
-            } catch (Exception ex) {
-                runOnUiThread(() -> {
-                    clothesContainer.removeAllViews();
-                    clothesContainer.addView(centerNote(t(R.string.not_available)));
-                });
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
             }
+        });
+        dialog.setOnDismissListener(v -> {
+            request.cancel(true);
+            appDialogs.remove(dialog);
         });
     }
 
     private LinearLayout clothingRow(JSONObject o) {
-        LinearLayout row = new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL); row.setGravity(Gravity.CENTER_VERTICAL); row.setPadding(dp(12),dp(10),dp(12),dp(10)); row.setBackground(round(lightTheme ? Color.rgb(250,250,250) : Color.argb(26,255,255,255), dp(14), lightTheme ? Color.rgb(220,220,220) : Color.argb(28,255,255,255),1));
-        row.setLayoutParams(lp(-1, -2, 0, 0, 0, 10));
-        ImageView img = new ImageView(this); img.setScaleType(ImageView.ScaleType.FIT_CENTER); row.addView(img, new LinearLayout.LayoutParams(dp(40), dp(40)));
+        LinearLayout row = suggestionSurface(false, false);
+        row.setBackground(ripple(round(subtleSurfaceColor(), dp(16), dialogStrokeColor(), 1)));
+        ImageView img = new ImageView(this);
+        img.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        img.setPadding(dp(5), dp(5), dp(5), dp(5));
+        img.setBackground(round(dialogFillColor(), dp(12), Color.TRANSPARENT, 0));
+        row.addView(img, lp(dp(48), dp(48), 0, 0, 12, 0));
         String code = firstText(o, "code", "classname", "className", "id");
-        if (setClothingRarityIcon(img, o)) img.setContentDescription(t(R.string.rarity));
-        LinearLayout txt = new LinearLayout(this); txt.setOrientation(LinearLayout.VERTICAL); LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, -2, 1); tp.leftMargin = dp(12); row.addView(txt,tp);
+        if (!setClothingRarityIcon(img, o)) img.setVisibility(View.GONE);
+        img.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        LinearLayout txt = new LinearLayout(this);
+        txt.setOrientation(LinearLayout.VERTICAL);
+        row.addView(txt, new LinearLayout.LayoutParams(0, -2, 1));
         String name = clothingName(o, code);
-        TextView nm = habboText(name.isEmpty()?t(R.string.item):name, 15, true); nm.setMaxLines(2); nm.setEllipsize(TextUtils.TruncateAt.END); txt.addView(nm);
+        TextView nm = habboText(name.isEmpty() ? t(R.string.item) : name, 16, true);
+        nm.setTextColor(accentTextColor());
+        nm.setIncludeFontPadding(true);
+        txt.addView(nm);
         String lineCode = clothingLineName(o, code);
         if (!lineCode.isEmpty()) txt.addView(text(lineCode, 13, themeMutedColor(), false));
+        JSONObject catalogue = ClothingDetails.primary(o);
+        if (catalogue != null && catalogue.optBoolean("tradeable")) {
+            int green = lightTheme ? 0xff226743 : 0xff8ad9a9;
+            TextView tradeable = text(t(R.string.item_tradeable), 11, green, true);
+            tradeable.setPadding(dp(7), dp(4), dp(7), dp(4));
+            tradeable.setBackground(round(mixColor(subtleSurfaceColor(), green, lightTheme ? .12f : .16f),
+                    dp(6), Color.TRANSPARENT, 0));
+            txt.addView(tradeable, lp(-2, -2, 0, 5, 0, 0));
+        }
+        JSONArray prices = ClothingDetails.prices(catalogue, currentHotelKey);
+        JSONObject offer = prices == null ? null : prices.optJSONObject(0);
+        if (offer != null) {
+            ArrayList<String> spoken = new ArrayList<>();
+            SpannableStringBuilder value = clothingPriceText(offer, spoken);
+            if (value.length() > 0) {
+                TextView price = text("", 13, primaryTextColor(), false);
+                price.setText(value);
+                price.setContentDescription(TextUtils.join(", ", spoken));
+                txt.addView(price, lp(-1, -2, 0, 6, 0, 0));
+            }
+        }
         row.setOnClickListener(v -> showClothingDetailsDialog(o));
         return row;
     }
@@ -8426,6 +8948,9 @@ public class MainActivity extends Activity {
                 clothingDetailsCache.put(code,result); clothingDetailsFetched.put(code,SystemClock.elapsedRealtime());
                 clothingDetailsFailed.remove(code);
                 return result;
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+                return null;
             } catch(Exception unavailable) {
                 if(clothingDetailsFailed.size()>=256)clothingDetailsFailed.clear();
                 clothingDetailsFailed.put(code,SystemClock.elapsedRealtime());
@@ -8440,35 +8965,91 @@ public class MainActivity extends Activity {
         finally { if(active.isDone()) clothingDetailsRequests.remove(code,active); }
     }
 
-    private ArrayList<JSONObject> clothingEntriesForFigure(String figure) {
-        try {
-            ArrayList<JSONObject> clothes=normalizeClothingEntries(unwrap(getJson(habbodexFigureUrl(figure))));
-            if(!clothes.isEmpty())return clothes;
-        } catch(Exception unavailable) {}
-        ArrayList<JSONObject> fallback=new ArrayList<>();
-        for(Map.Entry<String,String> part:figureCodesBySlot(figure).entrySet()) {
-            try { fallback.add(new JSONObject().put("code",part.getValue()).put("_slot",part.getKey()).put("_figureCode",part.getValue())); }
-            catch(Exception ignored){}
+    private ArrayList<JSONObject> clothingEntriesForFigure(String figure, String hotel) throws InterruptedException {
+        HashMap<String, String> parts = figureCodesBySlot(figure);
+        if (parts.isEmpty()) return new ArrayList<>();
+        String key = clothingFigureCacheKey(parts, hotel);
+        JSONObject payload = readClothingCache(clothingOutfitCache, key);
+        boolean needsFetch = payload == null;
+        if (needsFetch) {
+            try {
+                Object response = requestHabbodexLookup(habbodexFigureUrl(figure, hotel));
+                if (response instanceof JSONObject) payload = unwrap((JSONObject) response);
+                else if (response instanceof JSONArray) payload = new JSONObject().put("data", response);
+            } catch (InterruptedException cancelled) {
+                throw cancelled;
+            } catch (Exception error) {
+                AppDiagnostics.failure("clothing_for_figure", error);
+            }
+        }
+        if (payload != null && payload.optBoolean("ok", true) && payload.isNull("error")) {
+            ArrayList<JSONObject> clothes = prepareFigureClothing(payload, parts);
+            if (!clothes.isEmpty() || payload.length() == 0) {
+                if (needsFetch) {
+                    clothingOutfitCache.put(key, new CachedJsonResponse(payload.toString(), SystemClock.elapsedRealtime()));
+                    setHabbodexAvailability(true);
+                }
+                for (JSONObject item : clothes) {
+                    String code = clothingFigureCode(item);
+                    if (!code.isEmpty() && ClothingDetails.primary(item) != null) {
+                        clothingPartCache.put(hotel + ":" + code,
+                                new CachedJsonResponse(item.toString(), SystemClock.elapsedRealtime()));
+                    }
+                }
+                return clothes;
+            }
+        }
+        ArrayList<JSONObject> fallback = new ArrayList<>();
+        for (Map.Entry<String, String> part : new TreeMap<>(parts).entrySet()) {
+            fallback.add(fallbackClothingItem(part.getKey(), part.getValue()));
         }
         return fallback;
     }
 
-    private void enrichClothingEntries(ArrayList<JSONObject> clothes,String figure) {
-        HashMap<String,String> parts=figureCodesBySlot(figure);
-        for(JSONObject item:clothes) {
-            if(item==null)continue;
-            String code=ClothingDetails.code(item);
-            JSONObject details=fetchClothingDetails(code);
-            if(details!=null) {
-                try { item.put("_habboDexDetails",details); item.put("raritySource","habbodex"); }
-                catch(Exception ignored){}
-            } else {
-                item.remove("_habboDexDetails");
-                String slot=firstText(item,"_slot","slot","type","partType","category");
-                String part=parts.get(slot);
-                applyHabbonewsRarity(item,part==null?clothingFigureCode(item):part);
+    private String clothingFigureCacheKey(Map<String, String> parts, String hotel) {
+        StringBuilder key = new StringBuilder(hotel).append(':');
+        for (String part : new TreeMap<>(parts).values()) key.append(part).append('.');
+        return key.toString();
+    }
+
+    private ArrayList<JSONObject> prepareFigureClothing(JSONObject payload, Map<String, String> parts) {
+        ArrayList<JSONObject> clothes = normalizeClothingEntries(payload);
+        for (JSONObject item : clothes) {
+            String slot = firstText(item, "_slot", "slot", "type", "partType", "category").toLowerCase(Locale.ROOT);
+            String key = parts.get(slot);
+            if (key != null) {
+                try { item.put("_figureCode", key); } catch (JSONException ignored) {}
             }
+            if (ClothingDetails.primary(item) == null) applyHabbonewsRarity(item, clothingFigureCode(item));
         }
+        return clothes;
+    }
+
+    private JSONObject readClothingCache(android.util.LruCache<String, CachedJsonResponse> cache, String key) {
+        CachedJsonResponse stored = cache.get(key);
+        if (stored == null || SystemClock.elapsedRealtime() - stored.storedAtMs >= CLOTHING_CACHE_TTL_MS) return null;
+        try { return new JSONObject(stored.body); } catch (JSONException error) { return null; }
+    }
+
+    private JSONObject fallbackClothingItem(String slot, String figureCode) {
+        JSONObject item = new JSONObject();
+        try { item.put("code", figureCode).put("_slot", slot).put("_figureCode", figureCode); }
+        catch (JSONException ignored) {}
+        applyHabbonewsRarity(item, figureCode);
+        return item;
+    }
+
+    private JSONObject withExtraClothingDetails(JSONObject item) {
+        JSONObject primary = ClothingDetails.primary(item);
+        if (primary == null || primary.has("badgeInfo") || !habbodexAvailable
+                || Thread.currentThread().isInterrupted()) return item;
+        JSONObject details = fetchClothingDetails(ClothingDetails.code(primary));
+        if (details == null) return item;
+        JSONObject enriched = copyJsonObject(item);
+        if (enriched == null) return item;
+        try { enriched.put("_habboDexDetails", mergeComplementPayloads(details, primary)); }
+        catch (JSONException ignored) {}
+        return enriched;
     }
 
     private void appendClothingInformation(LinearLayout target,JSONObject item) {
@@ -8497,8 +9078,16 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout clothingPriceInfoRow(JSONObject offer) {
-        SpannableStringBuilder values = new SpannableStringBuilder();
         ArrayList<String> spokenValues = new ArrayList<>();
+        SpannableStringBuilder values = clothingPriceText(offer, spokenValues);
+        if (values.length() == 0) return null;
+        LinearLayout row = visualItemInfoRow(t(R.string.item_price), values);
+        row.getChildAt(1).setContentDescription(TextUtils.join(", ", spokenValues));
+        return row;
+    }
+
+    private SpannableStringBuilder clothingPriceText(JSONObject offer, ArrayList<String> spokenValues) {
+        SpannableStringBuilder values = new SpannableStringBuilder();
         String[] currencies = {"credits", "diamonds", "duckets"};
         int[] icons = {R.drawable.credits, R.drawable.diamonds, R.drawable.duckets};
         int[] labels = {R.string.currency_credits, R.string.currency_diamonds, R.string.currency_duckets};
@@ -8519,10 +9108,7 @@ public class MainActivity extends Activity {
                     start, start + 1, Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
             spokenValues.add(amount + " " + t(labels[i]));
         }
-        if (values.length() == 0) return null;
-        LinearLayout row = visualItemInfoRow(t(R.string.item_price), values);
-        row.getChildAt(1).setContentDescription(TextUtils.join(", ", spokenValues));
-        return row;
+        return values;
     }
 
     private void showClothingDetailsDialog(JSONObject item) {
@@ -8539,13 +9125,28 @@ public class MainActivity extends Activity {
         String fullImage=ClothingDetails.image(item,false);
         if(!fullImage.isEmpty())loadHabbodexClothingImage(image, fullImage);
         else setClothingRarityIcon(image,item);
-        appendClothingInformation(body,item);
+        LinearLayout info = collectionContent(body);
+        appendClothingInformation(info, item);
         TextView close=dialogButton(t(R.string.close)); body.addView(close,lp(-1,dp(46),0,4,0,0));
         close.setOnClickListener(v -> dialog.dismiss());
-        dialog.setContentView(scroll); applySafeAreaInsets(dialog.getWindow(),scroll); showTrackedDialog(dialog);
+        dialog.setContentView(scroll);
+        applySafeAreaInsets(dialog.getWindow(), scroll);
+        showProfileDetailDialog(dialog, scroll);
         Window window=dialog.getWindow();
         if(window!=null){ window.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
             window.setLayout(Math.min(getResources().getDisplayMetrics().widthPixels-dp(28),dp(460)),WindowManager.LayoutParams.WRAP_CONTENT); }
+        Future<?> request = executor.submit(() -> {
+            JSONObject extra = withExtraClothingDetails(item);
+            if (extra != item) runOnUiThread(() -> {
+                if (!dialog.isShowing()) return;
+                info.removeAllViews();
+                appendClothingInformation(info, extra);
+            });
+        });
+        dialog.setOnDismissListener(v -> {
+            request.cancel(true);
+            appDialogs.remove(dialog);
+        });
     }
 
     private void enrichClothingEntriesWithHabbonews(ArrayList<JSONObject> clothes, String figure) {
@@ -8807,11 +9408,15 @@ public class MainActivity extends Activity {
     }
 
     private String getRoomImageUrl(JSONObject room) {
-        String url = normalizeUrl(firstText(room, "thumbnailUrl", "url"));
+        String url = normalizeUrl(firstText(room, "thumbnailUrl", "imageUrl", "url"));
         return url == null ? "" : url.trim();
     }
 
     private View photoCarouselItem(JSONObject photo) {
+        return photoCarouselItem(photo, () -> showPhotoDialog(photo));
+    }
+
+    private View photoCarouselItem(JSONObject photo, Runnable openPhoto) {
         if (photo == null) return null;
         String url = getPhotoUrl(photo);
         String date = getPhotoTimestamp(photo);
@@ -8839,14 +9444,15 @@ public class MainActivity extends Activity {
         TextView dateText = text(
                 date,
                 12,
-                Color.argb(190,255,255,255),
+                themeMutedColor(),
                 false
         );
         dateText.setGravity(Gravity.CENTER);
         box.addView(dateText, lp(-1, -2, 0, 8, 0, 0));
         if (!url.isEmpty()) {
-            loadImage(image, url);
-            box.setOnClickListener(v -> showPhotoDialog(photo));
+            loadImageNearViewport(image, mainScroll, () -> Glide.with(this).load(url)
+                    .diskCacheStrategy(DiskCacheStrategy.DATA).dontAnimate().into(image));
+            box.setOnClickListener(v -> openPhoto.run());
         }
         return box;
     }
@@ -8856,6 +9462,7 @@ public class MainActivity extends Activity {
             ArrayList<JSONObject> items
     ) {
         if (row == null || items == null) return;
+        profilePhotoTutorialRow = row;
         for (int i = 0; i < items.size(); i++) {
             String itemTag = TAG_PHOTO_ITEM_PREFIX + i;
             if (row.findViewWithTag(itemTag) != null) continue;
@@ -8866,39 +9473,115 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void addPhotos(ProfileResult profileResult) {
-        if (profileResult == null) return;
-        ArrayList<JSONObject> list = profileResult.photos;
-        if (list.isEmpty() && !profileResult.photosHasMore && !profileResult.photosLoading) return;
-        final int loaded = list.size();
-        final int totalLabel = Math.max(profileResult.photosTotal, loaded);
-        LinearLayout c = sectionCardWithLoadMore(
-                t(R.string.user_photos),
-                loaded,
-                totalLabel > 0 ? totalLabel : loaded,
-                false,
-                false,
-                null
-        );
-        tagHorizontalCarouselTitle(c, TAG_PHOTOS_CAROUSEL_TITLE);
-        HorizontalScrollView hsv = new HorizontalScrollView(this); hsv.setHorizontalScrollBarEnabled(false);
-        LinearLayout row = new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setTag(TAG_PHOTOS_CAROUSEL_ROW);
-        hsv.addView(row);
-        c.addView(hsv, lp(-1, dp(165), 0, 0, 0, 0));
-        final HorizontalScrollView photosHsv = hsv;
-        if (photosScrollX > 0) photosHsv.post(() -> photosHsv.scrollTo(photosScrollX, 0));
-        appendPhotoCarouselItems(row, list);
-        if (profileResult.photosLoading) {
-            setHorizontalCarouselLoading(TAG_PHOTOS_CAROUSEL_ROW, true, 165);
+    private void renderProfilePhotos(ProfileResult profile, String dataMode) {
+        ProfileCollections collections = profileCollections;
+        ProfileItems removed = collections.deletedPhotos;
+        boolean hasCurrent = ProfileSectionPolicy.hasCurrentPhotos(profile);
+        boolean canQueryRemoved = collections.canQuery();
+        if (canQueryRemoved && !hasCurrent && !profileSectionsInProgress && !profile.photosLoading) {
+            collections.loadFirst(removed, removed.section.limit);
         }
-        if (profileResult.photosHasMore) {
-            bindHorizontalAutoLoad(
-                    photosHsv,
-                    row,
-                    () -> loadMorePhotos(profileResult, photosHsv)
-            );
-        }
+        if (!collections.photosTabSelectionTouched) collections.showingDeletedPhotos = !hasCurrent;
+        boolean visible = ProfileSectionPolicy.showPhotos(profile, canQueryRemoved, !removed.items.isEmpty(), removed.failed);
+        String signature = recordsSignature(profile.photos) + ":" + profile.photosHasMore + ":" + profile.photosLoading
+                + ":" + profile.photosTotal + ":" + (!hasCurrent && profileSectionsInProgress)
+                + ":" + canQueryRemoved + ":" + visible + dataMode;
+        renderProfileSection("photos", signature, profile.photos.size() + removed.items.size(), () -> {
+            if (visible) addPhotos(profile);
+            else {
+                removed.redraw = null;
+                profilePhotoTutorialRow = null;
+            }
+        });
+    }
+
+    private void addPhotos(ProfileResult profile) {
+        ProfileCollections collections = profileCollections;
+        ProfileItems history = collections.deletedPhotos;
+        LinearLayout card = sectionCard(null, 0, false);
+        TextView current = collectionTab("");
+        current.setTag(TAG_PHOTOS_CAROUSEL_TITLE);
+        TextView removed = collectionTab(t(R.string.profile_removed_photos));
+        addCollectionTabs(card, current, collections.canQuery() ? removed : null);
+        LinearLayout content = collectionContent(card);
+
+        Runnable draw = () -> {
+            profilePhotoTutorialRow = null;
+            photosScrollX = readCarouselScrollX(TAG_PHOTOS_CAROUSEL_ROW, photosScrollX);
+            collections.deletedPhotosScrollX = readCarouselScrollX(TAG_DELETED_PHOTOS_ROW,
+                    collections.deletedPhotosScrollX);
+            int loaded = profile.photos.size();
+            int total = Math.max(profile.photosTotal, loaded);
+            current.setText(t(R.string.photos) + " (" + formatCount(loaded) + "/" + formatCount(total) + ")");
+            boolean archived = collections.canQuery() && collections.showingDeletedPhotos;
+            selectCollectionTab(current, !archived);
+            selectCollectionTab(removed, archived);
+            clearGalleryImages(content);
+            content.removeAllViews();
+
+            if (archived) collections.loadFirst(history, history.section.limit);
+            ArrayList<JSONObject> items = archived ? history.items : profile.photos;
+            boolean loading = archived ? history.loading : profile.photosLoading;
+            boolean hasMore = archived ? history.next > 0 : profile.photosHasMore;
+            if (items.isEmpty()) {
+                if (loading || (!archived && profileSectionsInProgress)) collectionProgress(content);
+                else if (!archived || history.loaded && !history.failed) {
+                    content.addView(centerNote(t(archived ? R.string.profile_deleted_photos_empty
+                            : R.string.room_photos_empty_title)));
+                }
+            } else {
+                HorizontalScrollView carousel = new HorizontalScrollView(this);
+                carousel.setHorizontalScrollBarEnabled(false);
+                LinearLayout row = new LinearLayout(this);
+                row.setTag(archived ? TAG_DELETED_PHOTOS_ROW : TAG_PHOTOS_CAROUSEL_ROW);
+                carousel.addView(row);
+                content.addView(carousel, lp(-1, dp(165), 0, 0, 0, 0));
+                int scrollX = archived ? collections.deletedPhotosScrollX : photosScrollX;
+                if (scrollX > 0) carousel.post(() -> carousel.scrollTo(scrollX, 0));
+
+                if (archived) {
+                    for (JSONObject photo : items) row.addView(photoCarouselItem(photo, () -> {
+                        if (activePhotoViewer != null) activePhotoViewer.dialog.dismiss();
+                        PhotoViewerSession viewer = new PhotoViewerSession(photo, null, items);
+                        activePhotoViewer = viewer;
+                        viewer.show();
+                    }));
+                    if (hasMore && !history.failed) {
+                        bindHorizontalAutoLoad(carousel, row,
+                                () -> collections.load(history, 1, history.section.limit));
+                    }
+                } else {
+                    appendPhotoCarouselItems(row, items);
+                    if (loading) setHorizontalCarouselLoading(TAG_PHOTOS_CAROUSEL_ROW, true, 165);
+                    if (hasMore) bindHorizontalAutoLoad(carousel, row, () -> loadMorePhotos(profile, carousel));
+                    else carousel.setOnScrollChangeListener((v, x, y, oldX, oldY) -> scheduleProfileTutorialCheck());
+                }
+            }
+            if (archived && history.failed) collectionFailure(content, () -> {
+                collections.load(history, 1, history.section.limit);
+                if (history.redraw != null) history.redraw.run();
+            });
+            scheduleProfileTutorialCheck();
+        };
+        history.redraw = () -> {
+            if (card.isAttachedToWindow() && collections.showingDeletedPhotos) draw.run();
+            if (activePhotoViewer != null && activePhotoViewer.deletedPhotos == history.items) {
+                activePhotoViewer.onPhotosChanged();
+            }
+        };
+        current.setOnClickListener(v -> {
+            if (!collections.showingDeletedPhotos) return;
+            collections.photosTabSelectionTouched = true;
+            collections.showingDeletedPhotos = false;
+            draw.run();
+        });
+        removed.setOnClickListener(v -> {
+            if (collections.showingDeletedPhotos) return;
+            collections.photosTabSelectionTouched = true;
+            collections.showingDeletedPhotos = true;
+            draw.run();
+        });
+        draw.run();
     }
 
     private TextView loadMoreButton(String label, int shown, int total) {
@@ -8948,7 +9631,7 @@ public class MainActivity extends Activity {
     }
 
     private String getPhotoAuthorId(JSONObject photo) {
-        String id = firstText(photo, "creatorUniqueId", "creator_unique_id", "authorUniqueId", "userUniqueId", "uniqueId");
+        String id = firstText(photo, "creatorUniqueId", "creator_uniqueId", "creator_unique_id", "authorUniqueId", "userUniqueId", "uniqueId");
         for (String key : new String[]{"creator", "author", "user", "habbo"}) {
             if (id.isEmpty()) id = extractUniqueIdFromUnknown(photo == null ? null : photo.opt(key));
         }
@@ -8975,21 +9658,22 @@ public class MainActivity extends Activity {
     }
 
     private final class PhotoViewerSession implements PhotoSwipeLayout.Listener {
-        final Dialog dialog = new Dialog(MainActivity.this);
+        final Dialog dialog = new Dialog(MainActivity.this, R.style.AppTheme);
         final int token = activeSearchToken;
         final ProfileResult owner;
         final JSONObject standalone;
+        final ArrayList<JSONObject> deletedPhotos;
         final RoomPhotoGallerySession roomGallery;
         final PhotoViewerSession parentViewer;
-        final PhotoSwipeLayout imagePane = new PhotoSwipeLayout(MainActivity.this);
+        final PhotoSwipeLayout imagePane = new PhotoSwipeLayout(MainActivity.this, MainActivity.this::animationsEnabled);
         final ScrollView infoScroll = new ScrollView(MainActivity.this);
         final LinearLayout metadata = new LinearLayout(MainActivity.this);
         final TextView counter = text("", 13, themeMutedColor(), false);
-        final ProgressBar pageSpinner = new ProgressBar(MainActivity.this);
-        final ArrayList<com.bumptech.glide.request.target.Target<?>> preloads = new ArrayList<>();
+        final ProgressBar pageSpinner = loadingSpinner(android.R.attr.progressBarStyle);
         ImageView image;
+        ImageView previousImage, nextImage;
         JSONObject shownPhoto;
-        String preloadedNeighborsKey = "";
+        String previousUrl = "", nextUrl = "";
         int index, lastPrefetchedCount = -1;
         boolean moving, awaitingNext, closed, interacted, hintScheduled;
         ValueAnimator swipeHint;
@@ -9002,12 +9686,18 @@ public class MainActivity extends Activity {
         }
 
         PhotoViewerSession(JSONObject initial, RoomPhotoGallerySession gallery) {
+            this(initial, gallery, null);
+        }
+
+        PhotoViewerSession(JSONObject initial, RoomPhotoGallerySession gallery, ArrayList<JSONObject> deletedPhotos) {
             roomGallery = gallery;
+            this.deletedPhotos = deletedPhotos;
             parentViewer = gallery == null ? null : activePhotoViewer;
-            int found = findPhotoIndex(activeRenderedProfile, initial);
+            int found = deletedPhotos == null ? findPhotoIndex(activeRenderedProfile, initial) : -1;
             owner = gallery == null && found >= 0 ? activeRenderedProfile : null;
-            standalone = owner == null && gallery == null ? initial : null;
-            index = gallery == null ? Math.max(0, found) : Math.max(0, gallery.photos.indexOf(initial));
+            standalone = owner == null && gallery == null && deletedPhotos == null ? initial : null;
+            if (deletedPhotos != null) index = deletedPhotos.indexOf(initial);
+            else index = gallery == null ? Math.max(0, found) : Math.max(0, gallery.photos.indexOf(initial));
             imagePane.setListener(this);
             imagePane.setInteractionListener(() -> { interacted = true; cancelSwipeHint(); });
         }
@@ -9027,6 +9717,7 @@ public class MainActivity extends Activity {
         }
 
         ArrayList<JSONObject> photos() {
+            if (deletedPhotos != null) return deletedPhotos;
             if (roomGallery != null) return roomGallery.photos;
             ProfileResult current = profile();
             if (current != null) return current.photos;
@@ -9046,7 +9737,8 @@ public class MainActivity extends Activity {
             LinearLayout header = new LinearLayout(MainActivity.this);
             header.setGravity(Gravity.CENTER_VERTICAL);
             header.addView(uiIconButton("back", t(R.string.back), dialog::dismiss), new LinearLayout.LayoutParams(dp(48), dp(48)));
-            TextView title = text(t(R.string.photos), 22, primaryTextColor(), true);
+            TextView title = text(t(deletedPhotos == null ? R.string.photos : R.string.profile_deleted_photos),
+                    22, primaryTextColor(), true);
             LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, -2, 1);
             titleParams.leftMargin = dp(12);
             header.addView(title, titleParams);
@@ -9056,8 +9748,7 @@ public class MainActivity extends Activity {
             applyRoundedClip(imagePane, appearanceRadius(dp(20)));
             body.addView(imagePane, lp(-1, imageHeight, 0, 0, 0, 16));
             image = newImage();
-            imagePane.addView(image, new FrameLayout.LayoutParams(-1, -1));
-            imagePane.setContent(image);
+            imagePane.setPhotos(null, image, null);
             pageSpinner.setIndeterminateTintList(ColorStateList.valueOf(purple));
             pageSpinner.setBackground(round(dialogFillColor(), dp(999), dialogStrokeColor(), 1));
             pageSpinner.setPadding(dp(8), dp(8), dp(8), dp(8));
@@ -9075,30 +9766,30 @@ public class MainActivity extends Activity {
                 awaitingNext = false;
                 cancelSwipeHint();
                 appDialogs.remove(dialog);
-                for (int i = 0; i < imagePane.getChildCount(); i++) {
-                    View child = imagePane.getChildAt(i);
-                    child.animate().cancel();
-                    if (child instanceof ImageView) clearImage((ImageView) child);
-                }
-                clearPreloads();
+                clearImage(image);
+                clearImage(previousImage);
+                clearImage(nextImage);
                 if (activePhotoViewer == this) activePhotoViewer = parentViewer != null && !parentViewer.closed && parentViewer.dialog.isShowing()
                         ? parentViewer : null;
                 if (roomGallery != null && roomGallery.viewer == this) roomGallery.viewer = null;
                 if (activePhotoViewer == parentViewer && parentViewer != null && !activityDestroyed) parentViewer.onPhotosChanged();
             });
-            showFullScreenDialog(dialog, full);
+            showFullScreenDialog(dialog, full, body);
             showCurrentPhoto(false);
         }
 
         ImageView newImage() {
             ImageView next = new ImageView(MainActivity.this);
             next.setScaleType(ImageView.ScaleType.CENTER_CROP);
+            next.setBackgroundColor(subtleSurfaceColor());
             return next;
         }
 
         void loadPhotoImage(ImageView target, JSONObject photo) {
-            Glide.with(MainActivity.this).load(getPhotoUrl(photo)).override(imageWidth, imageHeight)
-                    .listener(new RequestListener<Drawable>() {
+            com.bumptech.glide.RequestBuilder<Drawable> request = Glide.with(MainActivity.this)
+                    .load(getPhotoUrl(photo)).override(imageWidth, imageHeight);
+            if (animationsEnabled()) request.transition(DrawableTransitionOptions.withCrossFade(320));
+            request.listener(new RequestListener<Drawable>() {
                         @Override public boolean onLoadFailed(GlideException error, Object model, Target<Drawable> holder, boolean first) { return false; }
                         @Override public boolean onResourceReady(Drawable resource, Object model, Target<Drawable> holder, DataSource source, boolean first) {
                             if (target == image && photo == shownPhoto) scheduleSwipeHint();
@@ -9109,23 +9800,22 @@ public class MainActivity extends Activity {
         }
 
         void scheduleSwipeHint() {
-            if (closed || interacted || hintScheduled || index != 0 || !canSwipe(1)
+            if (!animationsEnabled() || closed || interacted || hintScheduled || index != 0 || !canSwipe(1)
                     || getSharedPreferences(PREFS, MODE_PRIVATE).getInt("photo_swipe_hint_count", 0) >= 3) return;
             hintScheduled = true;
             hintTask = () -> {
-                if (closed || interacted || moving || index != 0 || !dialog.isShowing() || !canSwipe(1)) return;
+                if (!animationsEnabled() || closed || interacted || moving || index != 0 || !dialog.isShowing() || !canSwipe(1)) return;
                 SharedPreferences preferences = getSharedPreferences(PREFS, MODE_PRIVATE);
                 int count = preferences.getInt("photo_swipe_hint_count", 0);
                 if (count >= 3) return;
                 preferences.edit().putInt("photo_swipe_hint_count", count + 1).apply();
-                ImageView hinted = image;
                 swipeHint = ValueAnimator.ofFloat(0, 1);
                 swipeHint.setDuration(1200L);
                 swipeHint.setInterpolator(new android.view.animation.LinearInterpolator());
                 swipeHint.addUpdateListener(animation -> {
                     float fraction = (float) animation.getAnimatedValue();
                     float part = fraction <= .44f ? fraction / .44f : (1 - fraction) / .56f;
-                    hinted.setTranslationX(-dp(32) * (float)(.5 - .5 * Math.cos(Math.PI * part)));
+                    imagePane.setHintOffset(-dp(32) * (float)(.5 - .5 * Math.cos(Math.PI * part)));
                 });
                 swipeHint.start();
             };
@@ -9134,8 +9824,11 @@ public class MainActivity extends Activity {
 
         void cancelSwipeHint() {
             if (hintTask != null) imagePane.removeCallbacks(hintTask);
-            if (swipeHint != null) { swipeHint.cancel(); swipeHint = null; }
-            if (image != null && !moving) image.setTranslationX(0);
+            if (swipeHint != null) {
+                if (swipeHint.isRunning()) imagePane.setHintOffset(0f);
+                swipeHint.cancel();
+                swipeHint = null;
+            }
         }
 
         void updateSize() {
@@ -9144,6 +9837,7 @@ public class MainActivity extends Activity {
             ViewGroup.LayoutParams params = imagePane.getLayoutParams();
             if (params != null) { params.height = imageHeight; imagePane.setLayoutParams(params); }
             if (image != null && shownPhoto != null) loadPhotoImage(image, shownPhoto);
+            previousUrl = nextUrl = "";
             preloadNeighbors();
         }
 
@@ -9152,6 +9846,10 @@ public class MainActivity extends Activity {
             if (closed || index < 0 || index >= items.size()) return;
             shownPhoto = items.get(index);
             loadPhotoImage(image, shownPhoto);
+            updateCurrentPhoto(animateInfo);
+        }
+
+        void updateCurrentPhoto(boolean animateInfo) {
             bindInformation(shownPhoto, animateInfo);
             updateCounter();
             preloadNeighbors();
@@ -9159,13 +9857,13 @@ public class MainActivity extends Activity {
         }
 
         void bindInformation(JSONObject photo, boolean animate) {
-            metadata.animate().cancel();
+            motion.finish(metadata);
             metadata.removeAllViews();
             LinearLayout grid = new LinearLayout(MainActivity.this);
             grid.setOrientation(LinearLayout.VERTICAL);
             metadata.addView(grid, lp(-1, -2, 0, 0, 0, 8));
             populatePhotoInfoGrid(grid, photo, dialog);
-            if (roomGallery != null) {
+            if (roomGallery != null || standalone != null) {
                 String author = getPhotoAuthorName(photo);
                 if (!author.isEmpty()) {
                     LinearLayout authorRow = photoInfoCard(t(R.string.photo_author), author,
@@ -9177,16 +9875,13 @@ public class MainActivity extends Activity {
             if (animate) {
                 infoScroll.scrollTo(0, 0);
                 infoScroll.post(() -> { if (!closed && shownPhoto == photo) infoScroll.scrollTo(0, 0); });
-                metadata.setAlpha(.35f);
-                metadata.setTranslationY(dp(8));
-                metadata.animate().alpha(1).translationY(0).setDuration(220).start();
-            } else {
-                metadata.setAlpha(1);
-                metadata.setTranslationY(0);
+                motion.show(metadata, .14f, 14, 0L);
             }
             String roomId = getPhotoRoomId(photo);
+            String roomName = getPhotoRoomName(photo);
+            String ownerName = getPhotoRoomOwnerName(photo);
             boolean needsRoom = roomGallery == null && !roomId.isEmpty()
-                    && (getPhotoRoomName(photo).isEmpty() || getPhotoRoomOwnerName(photo).isEmpty())
+                    && (roomName.isEmpty() || ownerName.isEmpty())
                     && !photo.optBoolean("_officialRoomLookupDone", false);
             if (needsRoom) {
                 try { photo.put("_officialRoomLookupDone", true); } catch (Exception ignored) {}
@@ -9195,7 +9890,11 @@ public class MainActivity extends Activity {
                     if (roomInfo == null) return;
                     enrichPhotoWithRoomInfo(photo, roomInfo);
                     runOnUiThread(() -> {
-                        if (!closed && dialog.isShowing() && shownPhoto == photo) populatePhotoInfoGrid(grid, photo, dialog);
+                        if (closed || !dialog.isShowing() || shownPhoto != photo || !grid.isAttachedToWindow()) return;
+                        populatePhotoInfoGrid(grid, photo, dialog);
+                        if (!roomName.equals(getPhotoRoomName(photo)) || !ownerName.equals(getPhotoRoomOwnerName(photo))) {
+                            motion.show(grid, .14f, 12, 0L);
+                        }
                     });
                 });
             }
@@ -9203,7 +9902,8 @@ public class MainActivity extends Activity {
 
         void updateCounter() {
             ProfileResult current = profile();
-            int total = roomGallery != null ? Math.max(roomGallery.allPhotos.size(), roomGallery.total)
+            int total = deletedPhotos != null ? deletedPhotos.size()
+                    : roomGallery != null ? Math.max(roomGallery.allPhotos.size(), roomGallery.total)
                     : current == null ? 1 : Math.max(current.photos.size(), current.photosTotal);
             counter.setText(formatCount(index + 1) + " / " + formatCount(total));
         }
@@ -9222,8 +9922,7 @@ public class MainActivity extends Activity {
             ArrayList<JSONObject> items = photos();
             if (next >= 0 && next < items.size()) {
                 awaitingNext = false;
-                moveTo(next, direction);
-                return true;
+                return moveTo(next, direction);
             }
             ProfileResult current = profile();
             if (direction > 0 && roomGallery != null && roomGallery.hasMore()) {
@@ -9244,37 +9943,46 @@ public class MainActivity extends Activity {
             return false;
         }
 
-        void moveTo(int next, int direction) {
-            if (closed || moving) return;
+        boolean moveTo(int next, int direction) {
+            if (closed || moving) return false;
             ArrayList<JSONObject> items = photos();
-            if (next < 0 || next >= items.size()) return;
+            if (next < 0 || next >= items.size()) return false;
             cancelSwipeHint();
-            moving = true;
-            imagePane.setLocked(true);
+            preloadNeighbors();
+            ImageView incoming = direction > 0 ? nextImage : previousImage;
+            if (incoming == null) return false;
             ImageView outgoing = image;
-            ImageView incoming = newImage();
-            imagePane.addView(incoming, 0, new FrameLayout.LayoutParams(-1, -1));
-            int width = Math.max(dp(120), imagePane.getWidth());
-            incoming.setTranslationX(direction * width);
-            incoming.setAlpha(.75f);
-            index = next;
-            image = incoming;
-            imagePane.setContent(incoming);
+            JSONObject selected = items.get(next);
+            String outgoingUrl = getPhotoUrl(shownPhoto);
+            moving = true;
             pageSpinner.setVisibility(View.GONE);
-            showCurrentPhoto(true);
-            outgoing.animate().translationX(-direction * width).alpha(.75f).setDuration(260)
-                    .setInterpolator(new android.view.animation.DecelerateInterpolator()).start();
-            incoming.animate().translationX(0).alpha(1).setDuration(260)
-                    .setInterpolator(new android.view.animation.DecelerateInterpolator()).withEndAction(() -> {
-                        clearImage(outgoing);
-                        imagePane.removeView(outgoing);
-                        moving = false;
-                        imagePane.setLocked(false);
-                    }).start();
+            imagePane.settlePage(direction, () -> {
+                moving = false;
+                if (closed) return;
+                if (direction > 0) {
+                    clearImage(previousImage);
+                    previousImage = outgoing;
+                    previousUrl = outgoingUrl;
+                    nextImage = null;
+                    nextUrl = "";
+                } else {
+                    clearImage(nextImage);
+                    nextImage = outgoing;
+                    nextUrl = outgoingUrl;
+                    previousImage = null;
+                    previousUrl = "";
+                }
+                index = next;
+                image = incoming;
+                shownPhoto = selected;
+                updateCurrentPhoto(true);
+                onPhotosChanged();
+            });
+            return true;
         }
 
         void onPhotosChanged() {
-            if (closed || !dialog.isShowing()) return;
+            if (closed || moving || !dialog.isShowing()) return;
             if (roomGallery != null) {
                 if (roomGallery.closed) { dialog.dismiss(); return; }
                 updateCounter();
@@ -9338,34 +10046,39 @@ public class MainActivity extends Activity {
         }
 
         void preloadNeighbors() {
+            if (closed || moving) return;
             ArrayList<JSONObject> items = photos();
-            ArrayList<String> urls = new ArrayList<>();
-            StringBuilder key = new StringBuilder(imageWidth + "x" + imageHeight);
-            for (int neighbor : new int[]{index - 1, index + 1}) {
-                if (neighbor < 0 || neighbor >= items.size()) continue;
-                String url = getPhotoUrl(items.get(neighbor));
-                if (!url.isEmpty()) { urls.add(url); key.append('|').append(url); }
+            String before = index > 0 && index - 1 < items.size() ? getPhotoUrl(items.get(index - 1)) : "";
+            String after = index + 1 < items.size() ? getPhotoUrl(items.get(index + 1)) : "";
+            if (!before.equals(previousUrl)) {
+                clearImage(previousImage);
+                previousImage = loadNeighbor(before);
+                previousUrl = before;
             }
-            if (preloadedNeighborsKey.equals(key.toString())) return;
-            clearPreloads();
-            preloadedNeighborsKey = key.toString();
-            for (String url : urls) preloads.add(Glide.with(MainActivity.this).load(url).override(imageWidth, imageHeight).centerCrop().preload());
+            if (!after.equals(nextUrl)) {
+                clearImage(nextImage);
+                nextImage = loadNeighbor(after);
+                nextUrl = after;
+            }
+            imagePane.setPhotos(previousImage, image, nextImage);
         }
 
-        void clearPreloads() {
-            for (com.bumptech.glide.request.target.Target<?> target : preloads) {
-                try { Glide.with(MainActivity.this).clear(target); } catch (Exception ignored) {}
-            }
-            preloads.clear();
-            preloadedNeighborsKey = "";
+        ImageView loadNeighbor(String url) {
+            if (url.isEmpty()) return null;
+            ImageView neighbor = newImage();
+            Glide.with(MainActivity.this).load(url).override(imageWidth, imageHeight)
+                    .centerCrop().dontAnimate().into(neighbor);
+            return neighbor;
         }
 
         void clearImage(ImageView target) {
+            if (target == null) return;
             try { Glide.with(MainActivity.this).clear(target); } catch (Exception ignored) {}
         }
     }
 
     private void showRoomPhotosDialog(JSONObject photo) {
+        if (!habbodexAvailable) return;
         String roomId = getPhotoRoomId(photo);
         if (!roomId.matches("[1-9]\\d{0,11}")) return;
         if (activePhotoViewer != null) { activePhotoViewer.interacted = true; activePhotoViewer.cancelSwipeHint(); }
@@ -9384,7 +10097,7 @@ public class MainActivity extends Activity {
     }
 
     private final class RoomPhotoGallerySession {
-        final Dialog dialog = new Dialog(MainActivity.this);
+        final Dialog dialog = new Dialog(MainActivity.this, R.style.AppTheme);
         final String roomId, hotel;
         final int token = activeSearchToken;
         final ArrayList<JSONObject> allPhotos = new ArrayList<>(), photos = new ArrayList<>();
@@ -9467,7 +10180,7 @@ public class MainActivity extends Activity {
                 if (viewer != null && viewer.dialog.isShowing()) viewer.dialog.dismiss();
                 clearGalleryImages(list);
             });
-            showFullScreenDialog(dialog, full);
+            showFullScreenDialog(dialog, full, body);
             loadMore();
         }
 
@@ -9525,10 +10238,12 @@ public class MainActivity extends Activity {
         }
 
         void releaseChunk() {
+            boolean firstChunk = photos.isEmpty();
             int end = Math.min(allPhotos.size(), photos.size() + PAGE_CHUNK);
             while (photos.size() < end) photos.add(allPhotos.get(photos.size()));
             adapter.notifyDataSetChanged();
             renderFooter();
+            if (firstChunk && !photos.isEmpty()) motion.show(list, .14f, 14, 0L);
             if (viewer != null) viewer.onPhotosChanged();
         }
 
@@ -9596,7 +10311,7 @@ public class MainActivity extends Activity {
             footer.removeAllViews();
             footer.setMinimumHeight(0);
             if (loading) {
-                ProgressBar spinner = new ProgressBar(MainActivity.this);
+                ProgressBar spinner = loadingSpinner(android.R.attr.progressBarStyle);
                 spinner.setIndeterminateTintList(ColorStateList.valueOf(purple));
                 footer.addView(spinner, new LinearLayout.LayoutParams(dp(36), dp(36)));
             } else if (failed) {
@@ -9618,12 +10333,13 @@ public class MainActivity extends Activity {
             }
         }
 
-        void clearGalleryImages(View view) {
-            if (view instanceof ImageView) Glide.with(getApplicationContext()).clear((ImageView) view);
-            else if (view instanceof ViewGroup) {
-                ViewGroup group = (ViewGroup) view;
-                for (int i = 0; i < group.getChildCount(); i++) clearGalleryImages(group.getChildAt(i));
-            }
+    }
+
+    private void clearGalleryImages(View view) {
+        if (view instanceof ImageView) Glide.with(getApplicationContext()).clear((ImageView) view);
+        else if (view instanceof ViewGroup) {
+            ViewGroup group = (ViewGroup) view;
+            for (int i = 0; i < group.getChildCount(); i++) clearGalleryImages(group.getChildAt(i));
         }
     }
 
@@ -9642,7 +10358,7 @@ public class MainActivity extends Activity {
         if (!room.isEmpty()) {
             LinearLayout roomRow = photoInfoCard(t(R.string.room), room, "", "");
             addPhotoMetadataRow(card, roomRow);
-            if (!getPhotoRoomId(photo).isEmpty()) roomRow.setOnClickListener(v -> {
+            if (habbodexAvailable && !getPhotoRoomId(photo).isEmpty()) roomRow.setOnClickListener(v -> {
                 if (activePhotoViewer != null && activePhotoViewer.roomGallery != null
                         && activePhotoViewer.dialog == dialog && activePhotoViewer.roomGallery.roomId.equals(getPhotoRoomId(photo))) dialog.dismiss();
                 else showRoomPhotosDialog(photo);
@@ -9679,13 +10395,16 @@ public class MainActivity extends Activity {
         toggle.setOnClickListener(v -> {
             boolean open = likers.getVisibility() != View.VISIBLE;
             grid.setTag(open);
-            likers.animate().cancel();
+            motion.finish(likers);
             if (open) populate.run();
             likers.setVisibility(open ? View.VISIBLE : View.GONE);
             label.setText(t(open ? R.string.photo_hide_likes : R.string.photo_show_likes));
             toggle.setContentDescription(label.getText());
-            arrow.animate().rotation(open ? 90 : -90).setDuration(180).start();
-            if (open) { likers.setAlpha(0); likers.animate().alpha(1).setDuration(180).start(); }
+            float rotation = open ? 90f : -90f;
+            if (animationsEnabled()) {
+                arrow.animate().rotation(rotation).setDuration(180L).start();
+                if (open) motion.show(likers, 0f, 8, 0L);
+            } else arrow.setRotation(rotation);
         });
     }
 
@@ -9877,7 +10596,7 @@ public class MainActivity extends Activity {
     private void publishPaginationResult(ProfileResult source, int token) {
         if (!isActiveToken(token)) return;
         final ProfileResult snapshot;
-        synchronized (source) { snapshot = copyProfileResult(source); }
+        synchronized (source) { snapshot = copyProfileForDisplay(source); }
         runOnUiThread(() -> {
             if (isCurrentProfileResult(source, token)) renderProfile(snapshot);
         });
@@ -10007,167 +10726,503 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void addFriendsTabs(ProfileResult profileResult) {
-        if (profileResult == null) return;
-        ArrayList<JSONObject> friendsList = profileResult.friendsDatesReady
-                ? profileResult.friends
-                : new ArrayList<>();
-        ArrayList<JSONObject> removedList = profileResult.oldFriends == null
-                ? new ArrayList<>()
-                : profileResult.oldFriends;
-        if (!profileResult.friendsDatesReady
-                && friendsList.isEmpty() && removedList.isEmpty()
-                && !profileResult.removedFriendsLoading) return;
-        LinearLayout c = sectionCard(null, 0, false);
-        LinearLayout tabs = new LinearLayout(this);
-        tabs.setOrientation(LinearLayout.HORIZONTAL);
-        tabs.setGravity(Gravity.CENTER_VERTICAL);
-        c.addView(tabs, lp(-1, dp(58), 0, 0, 0, 14));
+    private final class ProfileCollections {
+        final String key;
+        final int token = activeSearchToken;
+        ProfileResult profile;
+        final ProfileItems friends = new ProfileItems(HabbodexProfilePage.Section.FRIENDS);
+        final ProfileItems removedFriends = new ProfileItems(HabbodexProfilePage.Section.REMOVED_FRIENDS);
+        final ProfileItems deletedPhotos = new ProfileItems(HabbodexProfilePage.Section.DELETED_PHOTOS);
+        final ProfileItems previousRooms = new ProfileItems(HabbodexProfilePage.Section.PREVIOUS_ROOMS);
+        final ProfileItems badges = new ProfileItems(HabbodexProfilePage.Section.BADGES);
+        String friendDraft = "", friendSearch = "", badgeDraft = "", badgeSearch = "";
+        boolean friendsOnlineOnly, showingDeletedPhotos, photosTabSelectionTouched, showingPreviousRooms;
+        int deletedPhotosScrollX, pendingFriendsPage, pendingMottoIndex = -1;
+        int roomsPage = 1;
+        ProfilePagePosition pagePosition;
+        HabbodexProfilePage.Rarity rarity = HabbodexProfilePage.Rarity.ANY;
+        HabbodexProfilePage.Sort sort = HabbodexProfilePage.Sort.LATEST;
 
-        int visibleFriendsTotal = Math.max(profileResult.friendsTotal, friendsList.size());
-        TextView btFriends = tabButton(t(R.string.friends) + " (" + formatCount(visibleFriendsTotal) + ")", true);
-        TextView btRemoved = trashTabButton(false);
-
-        tabs.addView(btFriends);
-        Space tabSpace = new Space(this);
-        tabs.addView(tabSpace, new LinearLayout.LayoutParams(0, 1, 1));
-        tabs.addView(btRemoved);
-
-        LinearLayout content = new LinearLayout(this); content.setOrientation(LinearLayout.VERTICAL); c.addView(content, lp(-1, -2, 0, 0, 0, 0));
-        if (!profileResult.friendsDatesReady && !removedList.isEmpty()
-                && !profileResult.friendsTabSelectionTouched) {
-            profileResult.friendsTabShowingRemoved = true;
+        ProfileCollections(String key, ProfileResult profile) {
+            this.key = key;
+            this.profile = profile;
         }
-        final boolean[] showingRemoved = {profileResult.friendsTabShowingRemoved};
-        final int[] page = {Math.max(1, profileResult.friendsTabPage)};
-        Runnable[] render = new Runnable[1];
-        render[0] = () -> {
-            content.removeAllViews();
-            btFriends.setBackground(showingRemoved[0] ? tabBg(false) : tabBg(true));
-            btFriends.setTextColor(showingRemoved[0] ? tabInactiveTextColor() : Color.WHITE);
-            btRemoved.setBackground(new TrashTabDrawable(showingRemoved[0]));
-            btRemoved.setText("");
-            ArrayList<JSONObject> data = showingRemoved[0]
-                    ? profileResult.oldFriends
-                    : (profileResult.friendsDatesReady ? profileResult.friends : new ArrayList<>());
-            if (!showingRemoved[0] && page[0] == 1) profileFriendTutorialTarget = null;
-            int loadedPages = Math.max(1, (int)Math.ceil(data.size() / 10.0));
-            if (page[0] > loadedPages) page[0] = loadedPages;
-            profileResult.friendsTabPage = page[0];
-            profileResult.friendsTabShowingRemoved = showingRemoved[0];
-            boolean removedWaiting = showingRemoved[0]
-                    && data.isEmpty()
-                    && !profileResult.removedFriendsDataAvailable
-                    && (profileSectionsInProgress || profileResult.removedFriendsLoading);
-            boolean removedUnavailable = showingRemoved[0]
-                    && data.isEmpty()
-                    && !profileResult.removedFriendsDataAvailable
-                    && !removedWaiting;
-            if (removedWaiting) {
-                content.addView(centerNote(t(R.string.loading_history)));
-            } else if (removedUnavailable) {
-                content.addView(centerNote(t(R.string.not_available)));
-            } else {
-                renderFriendsPage(content, data, page[0], 10, showingRemoved[0], profileResult.uniqueId);
-                renderPager(content, data.size(), 10, page, render[0], () -> {
-                    profileResult.friendsTabPage = page[0];
-                    profileResult.friendsTabShowingRemoved = showingRemoved[0];
-                    scrollMainToView(c, dp(12));
-                    if (showingRemoved[0]
-                            && profileResult.removedFriendsHasMore
-                            && page[0] >= Math.max(1, (int)Math.ceil(profileResult.oldFriends.size() / 10.0))) {
-                        loadMoreRemovedFriends(profileResult);
-                    } else if (!showingRemoved[0]
-                            && profileResult.friendsHasMore
-                            && page[0] >= Math.max(1, (int)Math.ceil(profileResult.friends.size() / 10.0))) {
-                        loadMoreFriends(profileResult);
+
+        boolean active() {
+            return profileCollections == this && isCurrentProfileResult(profile, token);
+        }
+
+        boolean canQuery() {
+            return habbodexAvailable && !profile.officialOnly && !profile.uniqueId.isEmpty();
+        }
+
+        void resetRemoteResults() {
+            friends.reset();
+            removedFriends.reset();
+            deletedPhotos.reset();
+            previousRooms.reset();
+            badges.reset();
+            showingDeletedPhotos = showingPreviousRooms = false;
+            photosTabSelectionTouched = false;
+            pagePosition = null;
+        }
+
+        void load(ProfileItems list, int targetPage, int perPage) {
+            if (!active() || !canQuery() || list.loading || list.next == 0) return;
+            int serverPage = list.next;
+            int generation = list.generation;
+            String term = list.section.isFriends() ? friendSearch : badgeSearch;
+            String url = HabbodexProfilePage.url(profile.uniqueId, list.section, serverPage, term,
+                    friendsOnlineOnly, profile.hideAchievementBadges, rarity, sort);
+            list.requestedPage = targetPage;
+            list.loading = true;
+            list.failed = false;
+            list.request = profileRequestsExecutor.submit(() -> {
+                HabbodexProfilePage response;
+                try {
+                    response = HabbodexProfilePage.decode(getJsonAny(url), serverPage, list.section.limit);
+                } catch (InterruptedException cancelled) {
+                    Thread.currentThread().interrupt();
+                    return;
+                } catch (Exception error) {
+                    AppDiagnostics.failure("profile_" + list.section.endpoint, error);
+                    response = null;
+                }
+                HabbodexProfilePage page = response;
+                runOnUiThread(() -> {
+                    if (!active() || generation != list.generation) return;
+                    list.loading = false;
+                    list.request = null;
+                    list.failed = page == null;
+                    if (page != null) {
+                        if (page.total >= 0) list.total = page.total;
+                        int previousSize = list.items.size();
+                        for (JSONObject record : page.items) {
+                            if (list.section == HabbodexProfilePage.Section.DELETED_PHOTOS
+                                    && getPhotoUrl(record).isEmpty()) continue;
+                            if (list.seen.add(profileCollectionItemKey(record))) list.items.add(record);
+                        }
+                        boolean repeated = previousSize > 0 && previousSize == list.items.size();
+                        list.next = repeated ? 0 : page.nextPage;
+                        if (list.section == HabbodexProfilePage.Section.PREVIOUS_ROOMS
+                                && list.next > 0 && list.items.size() < (long) list.requestedPage * perPage) {
+                            load(list, list.requestedPage, perPage);
+                            return;
+                        }
+                        if (list == deletedPhotos && list.items.isEmpty() && list.next > 0) {
+                            load(list, list.requestedPage, perPage);
+                            return;
+                        }
+                        list.loaded = true;
+                        list.page = Math.min(list.requestedPage, loadedPages(list.items.size(), perPage));
                     }
+                    Runnable previousRedraw = list.redraw;
+                    if (list == deletedPhotos && !ProfileSectionPolicy.hasCurrentPhotos(profile)) {
+                        renderProfile(activeRenderedProfile);
+                    }
+                    if (previousRedraw != null && previousRedraw == list.redraw) list.redraw.run();
                 });
-            }
-            boolean failed = showingRemoved[0] ? profileResult.removedFriendsLoadFailed : profileResult.friendsLoadFailed;
-            boolean loading = showingRemoved[0] ? profileResult.removedFriendsLoading : profileResult.friendsLoading;
-            boolean hasMore = showingRemoved[0] ? profileResult.removedFriendsHasMore : profileResult.friendsHasMore;
-            if (!profileSectionsInProgress && data.size() <= 10 && hasMore && !loading && !failed) {
-                final int token = boundProfileToken(profileResult);
-                uiHandler.post(() -> {
-                    if (!isCurrentProfileResult(profileResult, token)) return;
-                    if (showingRemoved[0]) loadMoreRemovedFriends(profileResult); else loadMoreFriends(profileResult);
-                });
-            }
-            if (failed && !loading) {
-                TextView retry = dialogButton(t(R.string.retry_section));
-                retry.setOnClickListener(v -> {
-                    retry.setEnabled(false);
-                    if (showingRemoved[0]) loadMoreRemovedFriends(profileResult); else loadMoreFriends(profileResult);
-                });
-                content.addView(retry, lp(-1, dp(42), 0, 8, 0, 0));
-            } else if (loading) content.addView(centerNote(t(R.string.loading_history)));
-        };
-        btFriends.setOnClickListener(v -> {
-            showingRemoved[0] = false;
-            page[0] = 1;
-            profileResult.friendsTabSelectionTouched = true;
-            profileResult.friendsTabShowingRemoved = false;
-            profileResult.friendsTabPage = 1;
-            render[0].run();
-        });
-        btRemoved.setOnClickListener(v -> {
-            showingRemoved[0] = true;
-            page[0] = 1;
-            profileResult.friendsTabSelectionTouched = true;
-            profileResult.friendsTabShowingRemoved = true;
-            profileResult.friendsTabPage = 1;
-            render[0].run();
-        });
-        render[0].run();
-        // Keep the slot present during progressive renders; it will load as soon as ads are allowed.
+            });
+        }
 
+        void loadFirst(ProfileItems list, int perPage) {
+            if (!list.loaded && !list.failed) load(list, 1, perPage);
+        }
+
+        JSONObject saveForResume() throws JSONException {
+            JSONObject saved = new JSONObject()
+                    .put("friendDraft", friendDraft).put("friendSearch", friendSearch)
+                    .put("badgeDraft", badgeDraft).put("badgeSearch", badgeSearch)
+                    .put("friendsOnlineOnly", friendsOnlineOnly)
+                    .put("showingDeletedPhotos", showingDeletedPhotos)
+                    .put("photosTabSelectionTouched", photosTabSelectionTouched)
+                    .put("showingPreviousRooms", showingPreviousRooms)
+                    .put("deletedPhotosScrollX", deletedPhotosScrollX)
+                    .put("roomsPage", roomsPage).put("rarity", rarity.name()).put("sort", sort.name());
+            for (ProfileItems list : new ProfileItems[]{friends, removedFriends, deletedPhotos, previousRooms, badges}) {
+                if (!list.loaded) continue;
+                saved.put(list.section.endpoint, new JSONObject()
+                        .put("items", new JSONArray(list.items)).put("total", list.total)
+                        .put("next", list.next).put("page", list.page));
+            }
+            return saved;
+        }
+
+        void restoreFromResume(JSONObject saved) {
+            friendDraft = saved.optString("friendDraft");
+            friendSearch = saved.optString("friendSearch");
+            badgeDraft = saved.optString("badgeDraft");
+            badgeSearch = saved.optString("badgeSearch");
+            friendsOnlineOnly = saved.optBoolean("friendsOnlineOnly");
+            roomsPage = Math.max(1, saved.optInt("roomsPage"));
+            for (HabbodexProfilePage.Rarity option : HabbodexProfilePage.Rarity.values()) {
+                if (option.name().equals(saved.optString("rarity"))) rarity = option;
+            }
+            for (HabbodexProfilePage.Sort option : HabbodexProfilePage.Sort.values()) {
+                if (option.name().equals(saved.optString("sort"))) sort = option;
+            }
+            if (!canQuery()) return;
+            showingDeletedPhotos = saved.optBoolean("showingDeletedPhotos");
+            photosTabSelectionTouched = saved.optBoolean("photosTabSelectionTouched");
+            showingPreviousRooms = saved.optBoolean("showingPreviousRooms");
+            deletedPhotosScrollX = Math.max(0, saved.optInt("deletedPhotosScrollX"));
+            for (ProfileItems list : new ProfileItems[]{friends, removedFriends, deletedPhotos, previousRooms, badges}) {
+                JSONObject contents = saved.optJSONObject(list.section.endpoint);
+                if (contents == null) continue;
+                for (JSONObject record : ProfileResumeSnapshot.records(contents, "items")) {
+                    if (list.seen.add(profileCollectionItemKey(record))) list.items.add(record);
+                }
+                list.loaded = true;
+                list.total = contents.optInt("total", -1);
+                list.next = Math.max(0, contents.optInt("next"));
+                list.page = list.requestedPage = Math.max(1, contents.optInt("page"));
+            }
+        }
     }
 
-    private int tabInactiveTextColor() { return lightTheme ? Color.rgb(70,70,70) : Color.argb(150,255,255,255); }
-
-    private TextView tabButton(String s, boolean active) {
-        TextView v = habboText(s, 16, true); v.setTextColor(active ? accentOnColor() : tabInactiveTextColor()); v.setGravity(Gravity.CENTER); v.setPadding(dp(13),0,dp(13),0); v.setBackground(tabBg(active));
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(-2, dp(44)); p.rightMargin = dp(8); v.setLayoutParams(p); return v;
+    private String profileCollectionItemKey(JSONObject record) {
+        String id = firstText(record, "uniqueId", "id", "code", "badgeCode");
+        return id.isEmpty() ? stableItemKey(record) : id;
     }
 
-    private TextView trashTabButton(boolean active) {
-        TextView v = text("", 16, Color.WHITE, true);
-        v.setGravity(Gravity.CENTER);
-        v.setPadding(0, 0, 0, 0);
-        v.setBackground(new TrashTabDrawable(active));
-        LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(46), dp(44));
-        p.leftMargin = dp(8);
-        v.setLayoutParams(p);
-        return v;
+    private static final class ProfileItems {
+        final HabbodexProfilePage.Section section;
+        final ArrayList<JSONObject> items = new ArrayList<>();
+        final HashSet<String> seen = new HashSet<>();
+        int total = -1, next = 1, page = 1, requestedPage = 1, generation;
+        boolean loaded, loading, failed;
+        Future<?> request;
+        Runnable redraw;
+
+        ProfileItems(HabbodexProfilePage.Section section) { this.section = section; }
+
+        int count() { return Math.max(total, items.size()); }
+
+        void reset() {
+            generation++;
+            if (request != null) request.cancel(true);
+            request = null;
+            items.clear();
+            seen.clear();
+            total = -1;
+            next = page = requestedPage = 1;
+            loaded = loading = failed = false;
+        }
+    }
+
+    private String collectionTitle(int title, int count) {
+        return count < 0 ? t(title) : t(title) + " (" + formatCount(count) + ")";
+    }
+
+    private TextView collectionTab(String title) {
+        TextView button = habboText(title, 16, true);
+        button.setGravity(Gravity.CENTER);
+        button.setIncludeFontPadding(true);
+        button.setPadding(dp(10), dp(6), dp(10), dp(6));
+        button.setMinHeight(dp(46));
+        button.setFocusable(true);
+        return button;
+    }
+
+    private void selectCollectionTab(TextView button, boolean selected) {
+        button.setSelected(selected);
+        button.setTextColor(primaryTextColor());
+        button.setBackground(ripple(tabBg(selected)));
+    }
+
+    private void addCollectionPair(LinearLayout row, View first, View second, int height) {
+        first.setMinimumHeight(dp(height));
+        second.setMinimumHeight(dp(height));
+        row.addView(first, new LinearLayout.LayoutParams(0, -1, 1));
+        LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, -1, 1);
+        right.leftMargin = dp(8);
+        row.addView(second, right);
+    }
+
+    private void addCollectionTabs(LinearLayout card, TextView current, TextView removed) {
+        LinearLayout row = new LinearLayout(this);
+        if (removed == null) row.addView(current, lp(-1, -2, 0, 0, 0, 0));
+        else addCollectionPair(row, current, removed, 46);
+        card.addView(row, lp(-1, -2, 0, 0, 0, 10));
     }
 
     private Drawable tabBg(boolean active) {
-        return active ? grad(dp(13),purple2,purple)
-                : round(subtleSurfaceColor(),dp(13),dialogStrokeColor(),1);
+        return active ? accentButtonBackground(dp(13))
+                : round(subtleSurfaceColor(), dp(13), dialogStrokeColor(), 1);
+    }
+
+    private LinearLayout collectionContent(LinearLayout card) {
+        LinearLayout content = new LinearLayout(this);
+        content.setOrientation(LinearLayout.VERTICAL);
+        card.addView(content, lp(-1, -2, 0, 0, 0, 0));
+        return content;
+    }
+
+    private void addCollectionSearch(LinearLayout card, int hint, String draft, String applied,
+                                     java.util.function.Consumer<String> edit,
+                                     java.util.function.Consumer<String> submit) {
+        EditText field = new EditText(this);
+        field.setTag(hint);
+        field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
+        field.setSingleLine(true);
+        field.setTextSize(15);
+        field.setTextColor(primaryTextColor());
+        field.setHintTextColor(themeMutedColor());
+        field.setHint(t(hint));
+        field.setText(draft);
+        field.setPadding(dp(12), 0, dp(12), 0);
+        field.setBackground(tabBg(false));
+        ToxicIcons searchIcon = new ToxicIcons("search", themeMutedColor());
+        searchIcon.setBounds(0, 0, dp(18), dp(18));
+        field.setCompoundDrawablesRelative(searchIcon, null, null, null);
+        field.setCompoundDrawablePadding(dp(9));
+        field.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
+
+        Runnable search = () -> {
+            if (field.isAttachedToWindow()) submit.accept(field.getText().toString().trim());
+        };
+        field.addTextChangedListener(new TextWatcher() {
+            @Override public void beforeTextChanged(CharSequence s, int start, int count, int after) {}
+            @Override public void onTextChanged(CharSequence s, int start, int before, int count) {
+                edit.accept(s.toString());
+                uiHandler.removeCallbacks(search);
+                uiHandler.postDelayed(search, SUGGESTION_DEBOUNCE_MS);
+            }
+            @Override public void afterTextChanged(Editable s) {}
+        });
+        field.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener() {
+            @Override public void onViewAttachedToWindow(View view) {
+                if (!draft.trim().equals(applied)) uiHandler.postDelayed(search, SUGGESTION_DEBOUNCE_MS);
+            }
+            @Override public void onViewDetachedFromWindow(View view) { uiHandler.removeCallbacks(search); }
+        });
+        field.setOnEditorActionListener((view, action, event) -> {
+            if (action != android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH) return false;
+            uiHandler.removeCallbacks(search);
+            search.run();
+            return true;
+        });
+        card.addView(field, lp(-1, dp(46), 0, 0, 0, 4));
+    }
+
+    private void collectionProgress(LinearLayout content) {
+        FrameLayout holder = new FrameLayout(this);
+        ProgressBar progress = loadingSpinner(android.R.attr.progressBarStyleSmall);
+        progress.setIndeterminateTintList(ColorStateList.valueOf(purple));
+        progress.setContentDescription(t(R.string.generic_loading));
+        holder.addView(progress, new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.CENTER));
+        content.addView(holder, lp(-1, dp(48), 0, 0, 0, 0));
+    }
+
+    private void collectionFailure(LinearLayout content, Runnable retry) {
+        content.addView(centerNote(t(R.string.profile_collection_failed)));
+        TextView button = dialogButton(t(R.string.retry_section));
+        button.setOnClickListener(v -> {
+            button.setEnabled(false);
+            retry.run();
+        });
+        content.addView(button, lp(-1, dp(42), 0, 2, 0, 0));
+    }
+
+    private int loadedPages(int count, int perPage) {
+        return Math.max(1, (int) Math.ceil(count / (double) perPage));
+    }
+
+    private void remoteCollectionPager(LinearLayout card, LinearLayout content, ProfileCollections collections,
+                                       ProfileItems list, int perPage, ProfilePageSection section, Runnable draw) {
+        boolean more = list.next > 0;
+        int available = more && section == ProfilePageSection.ROOMS ? list.items.size() / perPage
+                : loadedPages(list.items.size(), perPage);
+        int total = Math.max(available + (more ? 1 : 0), loadedPages(list.count(), perPage));
+        if (!more) total = available;
+        boolean nextEnabled = list.page < available || (more && !list.loading && !list.failed);
+        if (!list.items.isEmpty()) {
+            addCollectionPager(content, list.page, total, nextEnabled, section, selected -> {
+                if (selected <= available) {
+                    list.page = list.requestedPage = selected;
+                    draw.run();
+                } else if (!list.loading) collections.load(list, selected, perPage);
+                if (section == null) scrollMainToView(card, dp(12));
+            });
+        }
+        if (list.failed) collectionFailure(content, () -> {
+            collections.load(list, list.requestedPage, perPage);
+            draw.run();
+        });
+    }
+
+    private void addFriendsTabs(ProfileResult profile) {
+        ProfileCollections collections = profileCollections;
+        LinearLayout card = sectionCard(null, 0, false);
+        TextView current = collectionTab(t(R.string.friends));
+        TextView removed = collectionTab(t(R.string.removed));
+        boolean remoteAvailable = collections.canQuery();
+        addCollectionTabs(card, current, remoteAvailable ? removed : null);
+
+        if (remoteAvailable && !profile.friendsDatesReady && !profile.oldFriends.isEmpty()
+                && !profile.friendsTabSelectionTouched) profile.friendsTabShowingRemoved = true;
+        Runnable[] redraw = new Runnable[1];
+        Switch online = settingsSwitch(t(R.string.profile_friends_online_only), collections.friendsOnlineOnly);
+        online.setMinHeight(dp(46));
+        if (remoteAvailable || profile.officialOnly) {
+            addCollectionSearch(card, R.string.profile_friend_search_hint, collections.friendDraft, collections.friendSearch,
+                    value -> collections.friendDraft = value, term -> {
+                        if (term.equals(collections.friendSearch)) return;
+                        collections.friendSearch = term;
+                        collections.friends.reset();
+                        collections.removedFriends.reset();
+                        collections.pagePosition = null;
+                        profile.friendsTabPage = 1;
+                        collections.pendingFriendsPage = 0;
+                        redraw[0].run();
+                    });
+            card.addView(online, lp(-1, -2, 0, 0, 0, 4));
+        }
+        LinearLayout content = collectionContent(card);
+        redraw[0] = () -> {
+            final int perPage = 10;
+            boolean removedSelected = remoteAvailable && profile.friendsTabShowingRemoved;
+            boolean filteringCurrent = !collections.friendSearch.isEmpty() || collections.friendsOnlineOnly;
+            boolean filtering = collections.canQuery()
+                    && (removedSelected ? !collections.friendSearch.isEmpty() : filteringCurrent);
+            ProfileItems matches = removedSelected ? collections.removedFriends : collections.friends;
+            ArrayList<JSONObject> data = removedSelected ? profile.oldFriends : profile.friends;
+            if (profile.officialOnly && filteringCurrent) {
+                data = OfficialProfileFilters.friends(data, collections.friendSearch, collections.friendsOnlineOnly);
+            }
+            int currentCount = profile.officialOnly ? data.size() : Math.max(profile.friendsTotal, profile.friends.size());
+            if (filteringCurrent && remoteAvailable && (!removedSelected || collections.friends.loaded)) {
+                currentCount = collections.friends.loaded ? collections.friends.count() : -1;
+            }
+            current.setText(collectionTitle(R.string.friends, currentCount));
+            selectCollectionTab(current, !removedSelected);
+            selectCollectionTab(removed, removedSelected);
+            online.setVisibility(removedSelected ? View.GONE : View.VISIBLE);
+            clearGalleryImages(content);
+            content.removeAllViews();
+            if (!HabbodexProfilePage.validFriendSearch(collections.friendSearch)) {
+                content.addView(centerNote(tr(R.string.profile_friend_search_minimum,
+                        HabbodexProfilePage.FRIEND_SEARCH_MIN_LENGTH)));
+                return;
+            }
+            if (filtering) {
+                collections.loadFirst(matches, perPage);
+                if (matches.loaded) {
+                    renderFriendsPage(content, matches.items, matches.page, perPage, removedSelected, null);
+                } else if (matches.loading) collectionProgress(content);
+                remoteCollectionPager(card, content, collections, matches, perPage, ProfilePageSection.FRIENDS, redraw[0]);
+                return;
+            }
+
+            boolean loading = removedSelected ? profile.removedFriendsLoading : profile.friendsLoading;
+            boolean failed = removedSelected ? profile.removedFriendsLoadFailed : profile.friendsLoadFailed;
+            boolean more = removedSelected ? profile.removedFriendsHasMore : profile.friendsHasMore;
+            Runnable loadMore = () -> {
+                if (profile.friendsTabShowingRemoved) loadMoreRemovedFriends(profile);
+                else loadMoreFriends(profile);
+            };
+            int available = loadedPages(data.size(), perPage);
+            if (collections.pendingFriendsPage > 0) {
+                if (available >= collections.pendingFriendsPage) {
+                    profile.friendsTabPage = collections.pendingFriendsPage;
+                    collections.pendingFriendsPage = 0;
+                } else if (!loading && !failed && !more) collections.pendingFriendsPage = 0;
+            }
+            int page = Math.min(Math.max(1, profile.friendsTabPage), available);
+            profile.friendsTabPage = page;
+            if (!removedSelected && page == 1) profileFriendTutorialTarget = null;
+            if (data.isEmpty() && (loading || profileSectionsInProgress)) {
+                collectionProgress(content);
+            } else if (!profile.officialOnly && data.isEmpty() && !failed && isHabbodexTemporarilyUnavailable()
+                    && !(removedSelected && profile.removedFriendsDataAvailable)) {
+                content.addView(centerNote(t(R.string.not_available)));
+            } else if (!failed || !data.isEmpty()) {
+                renderFriendsPage(content, data, page, perPage, removedSelected,
+                        profile.officialOnly && collections.friendsOnlineOnly ? null : profile.uniqueId);
+            }
+            int total = removedSelected ? profile.removedFriendsTotal : profile.friendsTotal;
+            int totalPages = more ? Math.max(available + 1, loadedPages(total, perPage)) : available;
+            addCollectionPager(content, page, totalPages, page < available || (more && !loading && !failed),
+                    ProfilePageSection.FRIENDS, selected -> {
+                if (selected <= available) {
+                    collections.pendingFriendsPage = 0;
+                    profile.friendsTabPage = selected;
+                    redraw[0].run();
+                } else if (!loading && collections.pendingFriendsPage == 0) {
+                    collections.pendingFriendsPage = selected;
+                    loadMore.run();
+                }
+            });
+            if (failed && !loading) collectionFailure(content, loadMore);
+        };
+        collections.friends.redraw = () -> {
+            if (card.isAttachedToWindow() && !profile.friendsTabShowingRemoved) redraw[0].run();
+        };
+        collections.removedFriends.redraw = () -> {
+            if (card.isAttachedToWindow() && profile.friendsTabShowingRemoved) redraw[0].run();
+        };
+        current.setOnClickListener(v -> selectFriendTab(profile, false, redraw[0]));
+        removed.setOnClickListener(v -> selectFriendTab(profile, true, redraw[0]));
+        online.setOnCheckedChangeListener((button, checked) -> {
+            collections.friendsOnlineOnly = checked;
+            collections.friends.reset();
+            collections.friendSearch = collections.friendDraft.trim();
+            collections.removedFriends.reset();
+            collections.pendingFriendsPage = 0;
+            collections.pagePosition = null;
+            profile.friendsTabPage = 1;
+            redraw[0].run();
+        });
+        redraw[0].run();
+    }
+
+    private void selectFriendTab(ProfileResult profile, boolean removed, Runnable redraw) {
+        if (profile.friendsTabShowingRemoved == removed) return;
+        friendPresence.beginPage("friend-tab:" + activeSearchToken + ":" + removed);
+        profile.friendsTabSelectionTouched = true;
+        profile.friendsTabShowingRemoved = removed;
+        profile.friendsTabPage = 1;
+        profileCollections.pendingFriendsPage = 0;
+        profileCollections.pagePosition = null;
+        redraw.run();
     }
 
     private void renderFriendsPage(LinearLayout content, ArrayList<JSONObject> data, int page, int per, boolean removed, String ownerId) {
-        friendPresence.beginPage(activeSearchToken + ":" + currentHotelKey + ":" + removed + ":" + page,
-                currentHotelKey, removed ? "" : ownerId);
+        boolean livePresence = ownerId != null;
+        if (livePresence) {
+            friendPresence.beginPage(activeSearchToken + ":" + currentHotelKey + ":" + removed + ":" + page,
+                    currentHotelKey, removed ? "" : ownerId);
+        }
         if (data.isEmpty()) { content.addView(centerNote(removed ? t(R.string.no_removed_friend_found) : t(R.string.no_friend_found))); return; }
         int start = Math.max(0, (page-1)*per), end = Math.min(data.size(), start+per);
         for (int i=start; i<end; i+=2) {
             LinearLayout row = new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL); content.addView(row, lp(-1, -2, 0, 0, 0, 12));
-            row.addView(friendCard(data.get(i), removed), new LinearLayout.LayoutParams(0, dp(124), 1));
-            if (i+1<end) { LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(124), 1); p.leftMargin = dp(12); row.addView(friendCard(data.get(i+1), removed), p); }
-            else { Space sp = new Space(this); LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(0, dp(124), 1); p.leftMargin=dp(12); row.addView(sp,p); }
+            View second = i + 1 < end ? friendCard(data.get(i + 1), removed, livePresence) : new Space(this);
+            row.addView(friendCard(data.get(i), removed, livePresence), new LinearLayout.LayoutParams(0, -1, 1));
+            LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, -1, 1);
+            right.leftMargin = dp(12);
+            row.addView(second, right);
         }
     }
 
-    private LinearLayout friendCard(JSONObject f, boolean removed) {
+    private LinearLayout friendCard(JSONObject f, boolean removed, boolean livePresence) {
+        boolean banned = resolveBannedFromHistoricalData(f);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER);
+        card.setMinimumHeight(dp(124));
         card.setPadding(dp(8), dp(4), dp(8), dp(8));
-        card.setBackground(round(lightTheme ? Color.rgb(250,250,250) : Color.argb(20,255,255,255), dp(18), (removed || currentProfilePrivate) ? Color.argb(75, 255, 64, 64) : (lightTheme ? Color.rgb(220,220,220) : Color.argb(25,255,255,255)), 1));
+        int fill = lightTheme ? Color.rgb(250, 250, 250) : Color.argb(20, 255, 255, 255);
+        int redBorder = Color.argb(75, 255, 64, 64);
+        int border = removed || currentProfilePrivate ? redBorder
+                : lightTheme ? Color.rgb(220, 220, 220) : Color.argb(25, 255, 255, 255);
+        int surface = ColorUtils.compositeColors(fill, dialogFillColor());
+        int bannedFill = ColorUtils.compositeColors(redBorder, surface);
+        card.setBackground(banned ? round(bannedFill, dp(18), Color.TRANSPARENT, 0)
+                : round(fill, dp(18), border, 1));
 
-        String n = firstText(f, "name", "username", "habboName"); if (n.isEmpty()) n = t(R.string.profile);
+        String nick = firstText(f, "name", "username", "habboName");
+        String n = nick.isEmpty() ? t(R.string.profile) : nick;
         String fig = firstText(f, "figureString", "figure", "look", "avatarFigureString");
         String fid = firstText(f, "uniqueId", "id", "habboId");
         String date = removed
@@ -10182,7 +11237,7 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(-1, dp(62), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         hp.bottomMargin = dp(-2);
         headWrap.addView(head, hp);
-        loadHeadImageForKnownProfile(head, fig, fid, n, currentHotelKey);
+        loadHeadImageForKnownProfile(head, fig, fid, nick, currentHotelKey);
 
         if (isRecent(date)) {
             TextView novo = text(newBadgeLabel(), 9, Color.WHITE, true);
@@ -10193,30 +11248,36 @@ public class MainActivity extends Activity {
             FrameLayout.LayoutParams np = new FrameLayout.LayoutParams(dp(48), dp(18), Gravity.TOP|Gravity.CENTER_HORIZONTAL);
             headWrap.addView(novo,np);
         }
-        IconView dot = new IconView(this, "dot");
+        IconView indicator = new IconView(this, banned ? "ban" : "dot");
         FrameLayout.LayoutParams indicatorParams = new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.RIGHT | Gravity.TOP);
         indicatorParams.topMargin = dp(8); indicatorParams.rightMargin = dp(8);
-        headWrap.addView(dot, indicatorParams);
-        final String presenceName = n;
-        friendPresence.bind(card, currentHotelKey, fid, n, state -> {
-            dot.setVisibility(state == PresenceRepository.State.ONLINE ? View.VISIBLE : View.INVISIBLE);
-            String status = state == PresenceRepository.State.ONLINE ? t(R.string.online)
-                    : state == PresenceRepository.State.OFFLINE ? t(R.string.offline) : t(R.string.not_available);
-            dot.setContentDescription(status);
-            card.setContentDescription(presenceName + ", " + status);
-        });
+        headWrap.addView(indicator, indicatorParams);
+        if (banned) {
+            card.setContentDescription(n + ", " + t(R.string.profile_banned));
+        } else {
+            FriendPresenceController.Listener showPresence = state -> {
+                indicator.setVisibility(state == PresenceRepository.State.ONLINE ? View.VISIBLE : View.INVISIBLE);
+                String status = state == PresenceRepository.State.ONLINE ? t(R.string.online)
+                        : state == PresenceRepository.State.OFFLINE ? t(R.string.offline) : t(R.string.not_available);
+                indicator.setContentDescription(status);
+                card.setContentDescription(n + ", " + status);
+            };
+            if (livePresence) friendPresence.bind(card, currentHotelKey, fid, n, showPresence);
+            else showPresence.changed(PresenceRepository.readState(f));
+        }
 
         TextView name = habboText(n, 14, true);
+        if (banned && lightTheme) name.setTextColor(Color.BLACK);
         name.setGravity(Gravity.CENTER);
-        name.setMaxLines(1);
-        name.setEllipsize(TextUtils.TruncateAt.END);
+        name.setIncludeFontPadding(true);
         card.addView(name, lp(-1,-2,0,2,0,6));
 
         String formattedDate = niceDate(date);
         if (!formattedDate.isEmpty()) {
-            TextView d = text(formattedDate, 12, Color.argb(185,255,255,255), false);
+            int dateColor = banned ? (lightTheme ? Color.BLACK : primaryTextColor()) : themeMutedColor();
+            TextView d = text(formattedDate, 12, dateColor, false);
             d.setGravity(Gravity.CENTER);
-            d.setSingleLine(true);
+            d.setIncludeFontPadding(true);
             card.addView(d, lp(-1,-2,0,0,0,0));
         }
 
@@ -10224,61 +11285,185 @@ public class MainActivity extends Activity {
         final String friendId = fid;
         bindProfileCardOpenAndHold(
                 card,
-                fname,
+                nick,
                 currentHotelKey,
                 fig,
                 friendId,
+                banned,
                 () -> openProfileReference(fname, friendId, fig, currentHotelKey)
         );
-        if (!removed && profileFriendTutorialTarget == null) profileFriendTutorialTarget = card;
+        if (livePresence && !removed && profileFriendTutorialTarget == null) profileFriendTutorialTarget = card;
         return card;
     }
 
-    private void renderPager(LinearLayout content, int total, int per, int[] page, Runnable rerender) {
-        renderPager(content, total, per, page, rerender, null);
+    private void renderPager(LinearLayout content, int total, int per, int[] page,
+                             Runnable rerender, Runnable pageChanged) {
+        int pages = loadedPages(total, per);
+        addCollectionPager(content, page[0], pages, page[0] < pages, selected -> {
+            page[0] = selected;
+            rerender.run();
+            if (pageChanged != null) pageChanged.run();
+        });
     }
 
-    private void renderPager(LinearLayout content, int total, int per, int[] page, Runnable rerender, Runnable pageChanged) {
-        int totalPages = Math.max(1, (int)Math.ceil(total/(double)per));
-        if (totalPages <= 1) return;
-        TextView label = text(tr(R.string.page_of, page[0], totalPages), 16, lightTheme ? Color.rgb(33,33,33) : Color.WHITE, true); label.setGravity(Gravity.CENTER); content.addView(label, lp(-1,-2,0,6,0,12));
-        LinearLayout p = new LinearLayout(this); p.setGravity(Gravity.CENTER); p.setOrientation(LinearLayout.HORIZONTAL); content.addView(p, lp(-1, dp(58), 0, 0, 0, 0));
-        TextView prev = pageButton("‹", page[0] > 1); p.addView(prev);
-        TextView one = pageButton(String.valueOf(page[0]), true); one.setTextColor(Color.WHITE); one.setBackground(grad(dp(14), purple2, purple)); p.addView(one);
-        TextView next = pageButton("›", page[0] < totalPages); p.addView(next);
-        prev.setOnClickListener(v -> {
-            if (page[0] > 1) {
-                page[0]--;
-                rerender.run();
-                if (pageChanged != null) pageChanged.run();
-            }
+    private void addCollectionPager(LinearLayout content, int page, int pages, boolean nextEnabled,
+                                    java.util.function.IntConsumer selectPage) {
+        addCollectionPager(content, page, pages, nextEnabled, null, selectPage);
+    }
+
+    private void addCollectionPager(LinearLayout content, int page, int pages, boolean nextEnabled,
+                                    ProfilePageSection section, java.util.function.IntConsumer selectPage) {
+        if (pages <= 1) return;
+        TextView label = text(tr(R.string.page_of, page, pages), 16, primaryTextColor(), true);
+        label.setGravity(Gravity.CENTER);
+        content.addView(label, lp(-1, -2, 0, 6, 0, 12));
+        LinearLayout buttons = new LinearLayout(this);
+        buttons.setGravity(Gravity.CENTER);
+        content.addView(buttons, lp(-1, dp(58), 0, 0, 0, 0));
+        TextView previous = pageButton("‹", page > 1);
+        previous.setContentDescription(t(R.string.profile_previous_page));
+        previous.setOnClickListener(v -> {
+            rememberProfilePagePosition(section, buttons);
+            selectPage.accept(page - 1);
         });
+        previous.setEnabled(page > 1);
+        buttons.addView(previous);
+        TextView current = pageButton(String.valueOf(page), true);
+        current.setTextColor(primaryTextColor());
+        current.setBackground(accentButtonBackground(dp(14)));
+        buttons.addView(current);
+        TextView next = pageButton("›", nextEnabled);
+        next.setContentDescription(t(R.string.profile_next_page));
         next.setOnClickListener(v -> {
-            if (page[0] < totalPages) {
-                page[0]++;
-                rerender.run();
-                if (pageChanged != null) pageChanged.run();
+            rememberProfilePagePosition(section, buttons);
+            selectPage.accept(page + 1);
+        });
+        next.setEnabled(nextEnabled);
+        buttons.addView(next);
+        keepProfilePageInView(section, buttons);
+    }
+
+    private enum ProfilePageSection { FRIENDS, ROOMS }
+
+    private static final class ProfilePagePosition {
+        final ScrollView scroll;
+        final ProfilePageSection section;
+        final int footerBottom;
+        View pendingFooter;
+
+        ProfilePagePosition(ScrollView scroll, ProfilePageSection section, int footerBottom) {
+            this.scroll = scroll;
+            this.section = section;
+            this.footerBottom = footerBottom;
+        }
+    }
+
+    private void rememberProfilePagePosition(ProfilePageSection section, View buttons) {
+        if (section == null || mainScroll == null || profileCollections == null) return;
+        int bottom = footerBottomInViewport(mainScroll, buttons);
+        profileCollections.pagePosition = new ProfilePagePosition(mainScroll, section, bottom);
+        if (hideMainNavigationForPaging != null) hideMainNavigationForPaging.run();
+    }
+
+    private boolean profilePagePositionScheduled(ScrollView scroll) {
+        ProfilePagePosition position = profileCollections == null ? null : profileCollections.pagePosition;
+        return position != null && position.scroll == scroll && position.pendingFooter != null;
+    }
+
+    private int footerBottomInViewport(ScrollView scroll, View buttons) {
+        int[] location = new int[2];
+        scroll.getLocationOnScreen(location);
+        int viewportTop = location[1];
+        buttons.getLocationOnScreen(location);
+        return location[1] + buttons.getHeight() - viewportTop;
+    }
+
+    private void keepProfilePageInView(ProfilePageSection section, View buttons) {
+        ProfileCollections collections = profileCollections;
+        ProfilePagePosition position = collections == null ? null : collections.pagePosition;
+        if (position == null || position.section != section || position.scroll != mainScroll) return;
+        ScrollView scroll = position.scroll;
+        ViewTreeObserver observer = scroll.getViewTreeObserver();
+        position.pendingFooter = buttons;
+        observer.addOnPreDrawListener(new ViewTreeObserver.OnPreDrawListener() {
+            @Override public boolean onPreDraw() {
+                if (observer.isAlive()) observer.removeOnPreDrawListener(this);
+                if (position.pendingFooter != buttons) return true;
+                if (profileCollections == collections && collections.pagePosition == position
+                        && scroll == mainScroll && buttons.isAttachedToWindow()) {
+                    // The footer is a direct child of the result list, below the last row.
+                    int top = scroll.getPaddingTop() + dp(4);
+                    int bottom = scroll.getHeight() - scroll.getPaddingBottom() - dp(sectionPadding() + 12);
+                    int target = ProfileSectionsView.pagerBottomOffset(position.footerBottom, buttons.getBottom(), top, bottom);
+                    scroll.scrollBy(0, footerBottomInViewport(scroll, buttons) - target);
+                }
+                position.pendingFooter = null;
+                return true;
             }
         });
     }
 
-    private TextView pageButton(String s, boolean enabled) { TextView v = text(s, 20, enabled?Color.WHITE:Color.argb(70,255,255,255), true); v.setGravity(Gravity.CENTER); v.setBackground(round(Color.argb(14,255,255,255), dp(14), Color.argb(24,255,255,255), 1)); LinearLayout.LayoutParams p = new LinearLayout.LayoutParams(dp(44), dp(44)); p.setMargins(dp(6),0,dp(6),0); v.setLayoutParams(p); return v; }
+    private TextView pageButton(String label, boolean enabled) {
+        TextView button = text(label, 20, enabled ? primaryTextColor() : themeMutedColor(), true);
+        button.setGravity(Gravity.CENTER);
+        button.setAlpha(enabled ? 1f : .5f);
+        button.setBackground(tabBg(false));
+        LinearLayout.LayoutParams size = new LinearLayout.LayoutParams(dp(44), dp(44));
+        size.setMargins(dp(6), 0, dp(6), 0);
+        button.setLayoutParams(size);
+        return button;
+    }
 
-    private void addRoomsTabs(ArrayList<JSONObject> rooms) {
-        if (rooms == null || rooms.isEmpty()) return;
-        LinearLayout c = sectionCard(t(R.string.rooms), rooms.size(), true);
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        c.addView(content, lp(-1, -2, 0, 0, 0, 0));
-
-        final int[] page = {1};
-        Runnable[] render = new Runnable[1];
-        render[0] = () -> {
+    private void addRoomsTabs(ProfileResult profile) {
+        ProfileCollections collections = profileCollections;
+        ProfileItems history = collections.previousRooms;
+        LinearLayout card = sectionCard(null, 0, false);
+        int roomCount = Math.max(profile.roomsTotal, profile.rooms.size());
+        TextView current = collectionTab(collectionTitle(R.string.rooms,
+                roomCount == 0 && !profile.officialProfileAttempted ? -1 : roomCount));
+        TextView removed = collectionTab(t(R.string.removed));
+        addCollectionTabs(card, current, collections.canQuery() ? removed : null);
+        LinearLayout content = collectionContent(card);
+        int perPage = 5;
+        Runnable[] draw = new Runnable[1];
+        draw[0] = () -> {
+            boolean archived = collections.canQuery() && collections.showingPreviousRooms;
+            selectCollectionTab(current, !archived);
+            selectCollectionTab(removed, archived);
+            clearGalleryImages(content);
             content.removeAllViews();
-            renderRoomsPage(content, rooms, page[0], 5, false);
-            renderPager(content, rooms.size(), 5, page, render[0], () -> scrollMainToView(c, dp(12)));
+            if (archived) {
+                collections.loadFirst(history, perPage);
+                if (history.loaded) renderRoomsPage(content, history.items, history.page, perPage, true);
+                else if (history.loading) collectionProgress(content);
+                remoteCollectionPager(card, content, collections, history, perPage, ProfilePageSection.ROOMS, draw[0]);
+            } else {
+                int pages = loadedPages(profile.rooms.size(), perPage);
+                collections.roomsPage = Math.min(collections.roomsPage, pages);
+                renderRoomsPage(content, profile.rooms, collections.roomsPage, perPage, false);
+                addCollectionPager(content, collections.roomsPage, pages, collections.roomsPage < pages,
+                        ProfilePageSection.ROOMS, selected -> {
+                            collections.roomsPage = selected;
+                            draw[0].run();
+                        });
+            }
         };
-        render[0].run();
+        current.setOnClickListener(v -> {
+            if (!collections.showingPreviousRooms) return;
+            collections.pagePosition = null;
+            collections.showingPreviousRooms = false;
+            draw[0].run();
+        });
+        removed.setOnClickListener(v -> {
+            if (collections.showingPreviousRooms) return;
+            collections.pagePosition = null;
+            collections.showingPreviousRooms = true;
+            draw[0].run();
+        });
+        history.redraw = () -> {
+            if (card.isAttachedToWindow() && collections.showingPreviousRooms) draw[0].run();
+        };
+        draw[0].run();
     }
 
     private void renderRoomsPage(LinearLayout content, ArrayList<JSONObject> list, int page, int per, boolean oldRoom) {
@@ -10287,7 +11472,8 @@ public class MainActivity extends Activity {
         for (int i=start;i<end;i++) content.addView(roomRow(list.get(i), oldRoom));
     }
 
-    private LinearLayout roomRow(JSONObject room, boolean oldRoom) {
+    private LinearLayout roomRow(JSONObject room, boolean historical) {
+        boolean deleted = historical && jsonAnyTrue(room, "deleted");
         LinearLayout row = new LinearLayout(this);
         row.setOrientation(LinearLayout.HORIZONTAL);
         row.setGravity(Gravity.CENTER_VERTICAL);
@@ -10295,43 +11481,47 @@ public class MainActivity extends Activity {
         row.setBackground(round(
                 lightTheme ? Color.rgb(250,250,250) : Color.argb(18,255,255,255),
                 dp(16),
-                (oldRoom || currentProfilePrivate)
+                (deleted || currentProfilePrivate)
                         ? Color.argb(75, 255, 64, 64)
                         : (lightTheme ? Color.rgb(220,220,220) : Color.argb(24,255,255,255)),
                 1
         ));
-        row.setLayoutParams(lp(-1, dp(124), 0, 0, 0, 12));
+        row.setMinimumHeight(dp(124));
+        row.setLayoutParams(lp(-1, -2, 0, 0, 0, 12));
         applyRoundedClip(row, appearanceRadius(dp(16)));
 
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.CENTER_CROP);
         img.setBackgroundColor(subtleSurfaceColor());
-        row.addView(img, new LinearLayout.LayoutParams(dp(124), -1));
+        int imageWidth = Math.min(124, Math.round(getResources().getConfiguration().screenWidthDp * .28f));
+        row.addView(img, new LinearLayout.LayoutParams(dp(Math.max(72, imageWidth)), dp(124)));
         String image = getRoomImageUrl(room);
+        img.setImageResource(R.drawable.quarto);
         if (!image.isEmpty()) {
-            Glide.with(this).load(image).error(R.drawable.quarto).into(img);
-        } else {
-            img.setImageResource(R.drawable.quarto);
+            loadImageNearViewport(img, mainScroll, () -> Glide.with(this).load(image)
+                    .dontAnimate().placeholder(R.drawable.quarto).error(R.drawable.quarto).into(img));
         }
 
         LinearLayout txt = new LinearLayout(this);
         txt.setOrientation(LinearLayout.VERTICAL);
         txt.setGravity(Gravity.TOP);
         txt.setPadding(dp(12), dp(10), dp(12), dp(10));
-        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, -1, 1);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, -2, 1);
+        txt.setMinimumHeight(dp(124));
         row.addView(txt, tp);
 
-        String roomNameValue = firstText(room, "name", "roomName", "caption", "title");
-        String shownName = roomNameValue;
-        int nameSize = shownName.length() > 62 ? 10 : shownName.length() > 42 ? 11
-                : shownName.length() > 28 ? 12 : 14;
-        TextView roomName = habboText(shownName, nameSize, true);
-        roomName.setIncludeFontPadding(false);
-        roomName.setSingleLine(true);
-        roomName.setEllipsize(TextUtils.TruncateAt.END);
-        if (!shownName.isEmpty()) txt.addView(roomName, lp(-1, dp(18), 0, 0, 0, 1));
+        String shownName = firstText(room, "name", "roomName", "caption", "title");
+        if (!shownName.isEmpty()) {
+            TextView roomName = habboText(shownName, 14, true);
+            roomName.setIncludeFontPadding(true);
+            txt.addView(roomName, lp(-1, -2, 0, 0, 0, 2));
+        }
+        if (deleted) {
+            TextView status = text(t(R.string.profile_room_deleted), 11, themeMutedColor(), true);
+            status.setIncludeFontPadding(true);
+            txt.addView(status, lp(-1, -2, 0, 0, 0, 2));
+        }
 
-        // Tags permanecem diretamente abaixo do nome, sem aumentar a altura do card.
         ArrayList<String> tags = roomTags(room);
         String tagsText = "";
         if (!tags.isEmpty()) {
@@ -10343,38 +11533,27 @@ public class MainActivity extends Activity {
             tagsText = TextUtils.join("  ", tagParts);
         }
         if (!tagsText.isEmpty()) {
-            int tagsSize = tagsText.length() > 72 ? 8 : tagsText.length() > 44 ? 9 : 10;
             TextView tagsView = text(
                     tagsText,
-                    tagsSize,
+                    10,
                     lightTheme ? Color.rgb(92, 56, 128) : Color.rgb(226, 203, 255),
                     true
             );
-            tagsView.setIncludeFontPadding(false);
-            tagsView.setSingleLine(true);
-            tagsView.setEllipsize(TextUtils.TruncateAt.END);
-            txt.addView(tagsView, lp(-1, dp(14), 0, 0, 0, 1));
+            tagsView.setIncludeFontPadding(true);
+            txt.addView(tagsView, lp(-1, -2, 0, 0, 0, 2));
         }
 
         String desc = firstText(room, "description", "desc");
         if (!desc.isEmpty()) {
-            int descSize = desc.length() > 150 ? 8 : desc.length() > 90 ? 9 : 10;
-            TextView rd = habboText(desc, descSize, false);
-            rd.setIncludeFontPadding(false);
+            TextView rd = habboText(desc, 11, false);
+            rd.setIncludeFontPadding(true);
             rd.setTextColor(lightTheme
                     ? Color.rgb(82,82,88)
                     : Color.argb(210,255,255,255));
-            rd.setMaxLines(2);
-            rd.setEllipsize(TextUtils.TruncateAt.END);
-            rd.setGravity(Gravity.TOP);
-            rd.setLineSpacing(0, 0.96f);
-            LinearLayout.LayoutParams rdp = new LinearLayout.LayoutParams(-1, 0, 1f);
-            rdp.bottomMargin = dp(2);
-            txt.addView(rd, rdp);
-        } else {
-            Space flexibleSpace = new Space(this);
-            txt.addView(flexibleSpace, new LinearLayout.LayoutParams(-1, 0, 1f));
+            rd.setLineSpacing(dp(1), 1f);
+            txt.addView(rd, lp(-1, -2, 0, 0, 0, 2));
         }
+        txt.addView(new Space(this), new LinearLayout.LayoutParams(-1, 0, 1f));
 
         String score = emptyDash(firstText(room, "score", "rating"));
         String date = niceDateOnly(firstText(room, "createdAt", "creationTime", "date"));
@@ -10388,12 +11567,11 @@ public class MainActivity extends Activity {
         LinearLayout bottom = new LinearLayout(this);
         bottom.setOrientation(LinearLayout.HORIZONTAL);
         bottom.setGravity(Gravity.BOTTOM);
-        // 30dp: o rodapé termina exatamente junto à base da miniatura.
-        txt.addView(bottom, new LinearLayout.LayoutParams(-1, dp(30)));
-        bottom.addView(roomMetaColumn(t(R.string.room_rating), score), new LinearLayout.LayoutParams(0, -1, 1f));
-        bottom.addView(roomMetaColumn(t(R.string.room_limit), maxVisitors), new LinearLayout.LayoutParams(0, -1, 1f));
-        bottom.addView(roomMetaColumn(t(R.string.date), date), new LinearLayout.LayoutParams(0, -1, 1f));
-        if (firstText(room, "id", "roomId", "room_id").matches("[1-9]\\d{0,11}")) {
+        txt.addView(bottom, lp(-1, -2, 0, 6, 0, 0));
+        bottom.addView(roomMetaColumn(t(R.string.room_rating), score), new LinearLayout.LayoutParams(0, -2, 1f));
+        bottom.addView(roomMetaColumn(t(R.string.room_limit), maxVisitors), new LinearLayout.LayoutParams(0, -2, 1f));
+        bottom.addView(roomMetaColumn(t(R.string.date), date), new LinearLayout.LayoutParams(0, -2, 1.4f));
+        if (habbodexAvailable && firstText(room, "id", "roomId", "room_id").matches("[1-9]\\d{0,11}")) {
             row.setOnClickListener(v -> showRoomPhotosFromRoom(room));
         }
         return row;
@@ -10411,19 +11589,15 @@ public class MainActivity extends Activity {
                 lightTheme ? Color.rgb(115,115,120) : Color.argb(165,255,255,255),
                 false
         );
-        labelView.setIncludeFontPadding(false);
-        labelView.setSingleLine(true);
-        labelView.setEllipsize(TextUtils.TruncateAt.END);
-        column.addView(labelView, lp(-1, dp(12), 0, 0, 0, 0));
+        labelView.setIncludeFontPadding(true);
+        column.addView(labelView, lp(-1, -2, 0, 0, 0, 0));
 
         String safeValue = value == null ? "" : value.trim();
         int valueSize = safeValue.length() > 14 ? 8 : safeValue.length() > 9 ? 9 : 10;
         TextView valueView = habboText(safeValue, valueSize, true);
-        valueView.setIncludeFontPadding(false);
+        valueView.setIncludeFontPadding(true);
         valueView.setTextColor(lightTheme ? Color.rgb(46,46,50) : Color.WHITE);
-        valueView.setSingleLine(true);
-        valueView.setEllipsize(TextUtils.TruncateAt.END);
-        column.addView(valueView, lp(-1, dp(15), 0, 0, 0, 0));
+        column.addView(valueView, lp(-1, -2, 0, 0, 0, 0));
         return column;
     }
 
@@ -10483,134 +11657,224 @@ public class MainActivity extends Activity {
         if (list.isEmpty()) return;
         LinearLayout c = sectionCard(t(R.string.groups), list.size(), true);
 
-        ScrollView sv = new ScrollView(this);
+        ScrollView sv = new ScrollView(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int maxHeight = dp(392);
+                int mode = View.MeasureSpec.getMode(heightSpec);
+                if (mode == View.MeasureSpec.AT_MOST) maxHeight = Math.min(maxHeight, View.MeasureSpec.getSize(heightSpec));
+                int bounded = mode == View.MeasureSpec.EXACTLY ? heightSpec
+                        : View.MeasureSpec.makeMeasureSpec(maxHeight, View.MeasureSpec.AT_MOST);
+                super.onMeasure(widthSpec, bounded);
+            }
+        };
         sv.setVerticalScrollBarEnabled(true);
         sv.setScrollbarFadingEnabled(false);
+        sv.setScrollBarStyle(View.SCROLLBARS_INSIDE_INSET);
         tintScrollBar(sv);
         sv.setOnTouchListener((view, event) -> {
-            view.getParent().requestDisallowInterceptTouchEvent(true);
+            if (view.canScrollVertically(1) || view.canScrollVertically(-1)) {
+                view.getParent().requestDisallowInterceptTouchEvent(true);
+            }
             return false;
         });
 
         LinearLayout inner = new LinearLayout(this);
         inner.setOrientation(LinearLayout.VERTICAL);
         sv.addView(inner, new ScrollView.LayoutParams(-1, -2));
-        c.addView(sv, lp(-1, dp(Math.min(430, Math.max(120, 98 * Math.min(list.size(), 4)))), 0, 0, 0, 0));
+        c.addView(sv, lp(-1, -2, 0, 0, 0, 0));
 
         for (int i=0; i<list.size(); i++) {
             inner.addView(groupRow(list.get(i)));
         }
     }
 
-    private void addBadgesSection(ProfileResult r) {
-        if (r == null) return;
-        ArrayList<JSONObject> withAchievements = r.badgesWithAchievements == null
-                ? new ArrayList<>() : r.badgesWithAchievements;
-        ArrayList<JSONObject> normalSource = !withAchievements.isEmpty()
-                ? withAchievements
-                : (r.badges == null ? new ArrayList<>() : r.badges);
-        // Refiltra no próprio render para garantir que ACH_ nunca apareça quando
-        // "Ocultar conquistas" estiver ativo, mesmo após merges progressivos.
-        ArrayList<JSONObject> normal = withoutAchievementBadges(normalSource);
+    private void addBadgesSection(ProfileResult profile) {
+        ProfileCollections collections = profileCollections;
+        ProfileItems filtered = collections.badges;
+        LinearLayout card = sectionCard(null, 0, false);
+        TextView title = habboText(t(R.string.badges), 19, true);
+        title.setTextColor(primaryTextColor());
+        title.setAccessibilityLiveRegion(View.ACCESSIBILITY_LIVE_REGION_POLITE);
+        card.addView(title, lp(-1, -2, 0, 0, 0, 12));
 
-        int total = Math.max(0, r.badgesTotal);
-        try { total = Math.max(total, Integer.parseInt(String.valueOf(r.totalBadges))); } catch(Exception ignored) {}
-        total = Math.max(total, Math.max(normal.size(), withAchievements.size()));
-        // Em modo remoto paginado, não mostra uma grade vazia enquanto a
-        // primeira página do HabboDex ainda está chegando.
-        boolean waitingForBadges = r.badgesLoading || (profileSectionsInProgress && normalSource.isEmpty() && !r.badgesLoadFailed);
-        if (!waitingForBadges && r.badgesPagedMode && normal.isEmpty() && withAchievements.isEmpty()) return;
-        if (!waitingForBadges && total <= 0 && normal.isEmpty() && withAchievements.isEmpty()) return;
+        Runnable[] draw = new Runnable[1];
+        Runnable applyFilters = () -> {
+            collections.badgeSearch = collections.badgeDraft.trim();
+            profile.badgesTabPage = 1;
+            filtered.reset();
+            draw[0].run();
+        };
+        if (collections.canQuery() || profile.officialOnly) {
+            addCollectionSearch(card, R.string.profile_badge_search_hint, collections.badgeDraft, collections.badgeSearch,
+                    value -> collections.badgeDraft = value, term -> {
+                        if (!term.equals(collections.badgeSearch)) applyFilters.run();
+                    });
+        }
+        if (collections.canQuery()) {
+            LinearLayout choices = new LinearLayout(this);
+            HabbodexProfilePage.Rarity[] rarities = HabbodexProfilePage.Rarity.values();
+            int[] rarityLabels = Arrays.stream(rarities).mapToInt(value -> value.label).toArray();
+            HabbodexProfilePage.Sort[] sorts = HabbodexProfilePage.Sort.values();
+            int[] sortLabels = Arrays.stream(sorts).mapToInt(value -> value.label).toArray();
+            LinearLayout rarityControl = badgeFilterControl(R.string.profile_badge_filter_rarity);
+            LinearLayout sortControl = badgeFilterControl(R.string.profile_badge_filter_sort);
+            TextView rarityValue = rarityControl.findViewWithTag("badge_filter_value");
+            TextView sortValue = sortControl.findViewWithTag("badge_filter_value");
+            rarityValue.setText(t(collections.rarity.label));
+            sortValue.setText(t(collections.sort.label));
+            rarityControl.setOnClickListener(v -> showBadgeFilterChoices(R.string.profile_badge_filter_rarity,
+                    rarityLabels, collections.rarity.ordinal(), selected -> {
+                        collections.rarity = rarities[selected];
+                        rarityValue.setText(t(collections.rarity.label));
+                        applyFilters.run();
+                    }));
+            sortControl.setOnClickListener(v -> showBadgeFilterChoices(R.string.profile_badge_filter_sort,
+                    sortLabels, collections.sort.ordinal(), selected -> {
+                        collections.sort = sorts[selected];
+                        sortValue.setText(t(collections.sort.label));
+                        applyFilters.run();
+                    }));
+            addCollectionPair(choices, rarityControl, sortControl, 68);
+            card.addView(choices, lp(-1, -2, 0, 4, 0, 0));
+        }
 
-        LinearLayout c = sectionCard(t(R.string.badges), total, total > 0);
-
-        LinearLayout controls = new LinearLayout(this);
-        controls.setOrientation(LinearLayout.HORIZONTAL);
-        controls.setGravity(Gravity.LEFT | Gravity.CENTER_VERTICAL);
-        c.addView(controls, lp(-1, dp(46), 0, 0, 0, 10));
-
-        final boolean[] hideAchievementBadges = {r.hideAchievementBadges};
-        final int[] page = {Math.max(1, r.badgesTabPage)};
-
-        TextView hideLabel = text(t(R.string.hide_badges), 15, lightTheme ? Color.rgb(33,33,33) : Color.WHITE, true);
-        hideLabel.setGravity(Gravity.CENTER_VERTICAL);
-        controls.addView(hideLabel, new LinearLayout.LayoutParams(0, dp(42), 1));
-
-        TextView hideToggle = text("", 14, Color.WHITE, true);
-        hideToggle.setGravity(Gravity.CENTER);
-        hideToggle.setPadding(0, 0, 0, 0);
-        LinearLayout.LayoutParams toggleLp = new LinearLayout.LayoutParams(dp(58), dp(32));
-        toggleLp.leftMargin = dp(10);
-        controls.addView(hideToggle, toggleLp);
-
-        LinearLayout content = new LinearLayout(this);
-        content.setOrientation(LinearLayout.VERTICAL);
-        c.addView(content, lp(-1, -2, 0, 0, 0, 0));
-
-        Runnable[] render = new Runnable[1];
-        render[0] = () -> {
+        Switch hide = settingsSwitch(t(R.string.hide_badges), profile.hideAchievementBadges);
+        hide.setMinHeight(dp(48));
+        hide.setOnCheckedChangeListener((button, checked) -> {
+            syncHideAchievementBadgesState(profile, checked);
+            applyFilters.run();
+        });
+        card.addView(hide, lp(-1, -2, 0, 0, 0, 2));
+        LinearLayout content = collectionContent(card);
+        draw[0] = () -> {
+            final int perPage = 24;
+            clearGalleryImages(content);
             content.removeAllViews();
-            hideToggle.setText("");
-            hideToggle.setBackground(new AchievementSwitchDrawable(hideAchievementBadges[0]));
-
-            ArrayList<JSONObject> fullData = r.badgesWithAchievements == null
-                    ? new ArrayList<>() : r.badgesWithAchievements;
-            if (fullData.isEmpty() && r.badges != null) fullData = r.badges;
-            ArrayList<JSONObject> data = hideAchievementBadges[0]
-                    ? withoutAchievementBadges(fullData)
-                    : fullData;
-            int loadedPages = Math.max(1, (int)Math.ceil(data.size() / 24.0));
-            if (page[0] > loadedPages) page[0] = loadedPages;
-            r.badgesTabPage = page[0];
-            r.hideAchievementBadges = hideAchievementBadges[0];
-
-            if (data.isEmpty() && (r.badgesLoading || (profileSectionsInProgress && !r.badgesLoadFailed))) {
-                addBadgeSkeletonGrid(content, 12);
+            boolean defaults = collections.badgeSearch.isEmpty()
+                    && collections.rarity == HabbodexProfilePage.Rarity.ANY
+                    && collections.sort == HabbodexProfilePage.Sort.LATEST;
+            if (collections.canQuery() && (!defaults || !profileSectionsInProgress)) {
+                collections.loadFirst(filtered, perPage);
+            }
+            if (filtered.loaded) {
+                title.setText(collectionTitle(R.string.badges, filtered.count()));
+                renderBadgePage(content, filtered.items, filtered.page, perPage, collections.rarity);
+                remoteCollectionPager(card, content, collections, filtered, perPage, null, draw[0]);
                 return;
             }
-            renderBadgePage(content, data, page[0], 24);
-            if (r.badgesLoading) {
-                addBadgeSkeletonGrid(content, 4);
+
+            ArrayList<JSONObject> base = profile.badgesWithAchievements.isEmpty()
+                    ? profile.badges : profile.badgesWithAchievements;
+            ArrayList<JSONObject> data = profile.hideAchievementBadges ? withoutAchievementBadges(base) : base;
+            if (profile.officialOnly) {
+                ArrayList<JSONObject> matches = OfficialProfileFilters.badges(data, collections.badgeSearch);
+                title.setText(collectionTitle(R.string.badges, matches.size()));
+                int[] localPage = {Math.min(profile.badgesTabPage, loadedPages(matches.size(), perPage))};
+                renderBadgePage(content, matches, localPage[0], perPage);
+                renderPager(content, matches.size(), perPage, localPage, () -> {
+                    profile.badgesTabPage = localPage[0];
+                    draw[0].run();
+                }, () -> scrollMainToView(card, dp(12)));
+                return;
             }
-            final ArrayList<JSONObject> currentData = data;
-            renderPager(content, currentData.size(), 24, page, render[0], () -> {
-                r.badgesTabPage = page[0];
-                r.hideAchievementBadges = hideAchievementBadges[0];
-                if (r.badgesHasMore
-                        && page[0] >= Math.max(1, (int)Math.ceil(currentData.size() / 24.0))) {
-                    loadMoreBadges(r, render[0]);
-                }
+            int total = -1;
+            if (defaults && !profileSectionsInProgress && !profile.badgesHasMore) total = data.size();
+            title.setText(collectionTitle(R.string.badges, total));
+            if (defaults && !data.isEmpty()) {
+                int[] page = {Math.min(profile.badgesTabPage, loadedPages(data.size(), perPage))};
+                renderBadgePage(content, data, page[0], perPage);
+                renderPager(content, data.size(), perPage, page, () -> {
+                    profile.badgesTabPage = page[0];
+                    draw[0].run();
+                    if (profile.badgesHasMore && !profile.badgesLoadFailed
+                            && page[0] >= loadedPages(data.size(), perPage)) loadMoreBadges(profile);
+                }, null);
+            } else if (filtered.loading || (defaults && profileSectionsInProgress)) {
+                addBadgeSkeletonGrid(content, 8);
+            } else if (!filtered.failed) content.addView(centerNote(t(R.string.no_badges_found)));
+            if (filtered.failed) collectionFailure(content, () -> {
+                collections.load(filtered, 1, perPage);
+                draw[0].run();
             });
-            if (!profileSectionsInProgress
-                    && r.badgesHasMore
-                    && currentData.size() <= 24
-                    && !r.badgesLoading && !r.badgesLoadFailed) {
-                final int badgeProfileToken = boundProfileToken(r);
-                uiHandler.post(() -> {
-                    if (!isCurrentProfileResult(r, badgeProfileToken)) return;
-                    loadMoreBadges(r, render[0]);
-                });
-            }
-            if (r.badgesLoadFailed && !r.badgesLoading) {
-                TextView retry = dialogButton(t(R.string.retry_section));
-                retry.setOnClickListener(v -> { retry.setEnabled(false); loadMoreBadges(r); });
-                content.addView(retry, lp(-1, dp(42), 0, 8, 0, 0));
-            }
         };
-
-        View.OnClickListener toggleAction = v -> {
-            hideAchievementBadges[0] = !hideAchievementBadges[0];
-            syncHideAchievementBadgesState(r, hideAchievementBadges[0]);
-            page[0] = 1;
-            r.badgesTabPage = 1;
-            render[0].run();
-        };
-        hideToggle.setOnClickListener(toggleAction);
-        hideLabel.setOnClickListener(toggleAction);
-
-        render[0].run();
+        filtered.redraw = () -> { if (card.isAttachedToWindow()) draw[0].run(); };
+        draw[0].run();
     }
 
+    private LinearLayout badgeFilterControl(int label) {
+        LinearLayout surface = new LinearLayout(this);
+        surface.setOrientation(LinearLayout.VERTICAL);
+        surface.setGravity(Gravity.CENTER_VERTICAL);
+        surface.setPadding(dp(10), dp(8), dp(10), dp(8));
+        surface.setFocusable(true);
+        surface.setBackground(ripple(round(mixColor(subtleSurfaceColor(), purple, lightTheme ? .04f : .10f),
+                dp(14), dialogStrokeColor(), 1)));
+        TextView heading = text(t(label), 11, themeMutedColor(), true);
+        heading.setIncludeFontPadding(true);
+        surface.addView(heading, lp(-1, -2, 0, 0, 0, 2));
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        TextView value = text("", 13, primaryTextColor(), true);
+        value.setTag("badge_filter_value");
+        value.setIncludeFontPadding(true);
+        row.addView(value, new LinearLayout.LayoutParams(0, -2, 1));
+        ImageView chevron = new ImageView(this);
+        chevron.setImageDrawable(new ToxicIcons("arrow", accentTextColor()));
+        chevron.setRotation(90f);
+        chevron.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(chevron, lp(dp(16), dp(16), 4, 0, 0, 0));
+        surface.addView(row, lp(-1, -2, 0, 0, 0, 0));
+        return surface;
+    }
+
+    private void showBadgeFilterChoices(int label, int[] options, int active,
+                                       java.util.function.IntConsumer onSelect) {
+        Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        LinearLayout body = new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(16), dp(12), dp(16), dp(16));
+        body.setBackground(round(dialogFillColor(), dp(22), dialogStrokeColor(), 1));
+        LinearLayout header = new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        header.addView(text(t(label), 18, primaryTextColor(), true),
+                new LinearLayout.LayoutParams(0, -2, 1));
+        header.addView(uiIconButton("close", t(R.string.close), dialog::dismiss),
+                new LinearLayout.LayoutParams(dp(44), dp(44)));
+        body.addView(header, lp(-1, -2, 0, 0, 0, 8));
+        ScrollView scroll = new ScrollView(this);
+        LinearLayout list = new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);
+        for (int i = 0; i < options.length; i++) {
+            int selected = i;
+            boolean checked = i == active;
+            LinearLayout row = new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(12), 0, dp(12), 0);
+            row.setSelected(checked);
+            row.setFocusable(true);
+            row.setBackground(ripple(appearanceChoiceBackground(dp(12), checked)));
+            row.addView(text(t(options[i]), 15, primaryTextColor(), checked),
+                    new LinearLayout.LayoutParams(0, -2, 1));
+            if (checked) {
+                ImageView check = new ImageView(this);
+                check.setImageDrawable(new ToxicIcons("check", primaryTextColor()));
+                check.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+                row.addView(check, lp(dp(20), dp(20), 8, 0, 0, 0));
+            }
+            row.setOnClickListener(v -> {
+                dialog.dismiss();
+                if (selected != active) onSelect.accept(selected);
+            });
+            list.addView(row, lp(-1, dp(46), 0, 0, 0, 6));
+        }
+        int height = Math.min(dp(options.length * 52), getResources().getDisplayMetrics().heightPixels / 2);
+        body.addView(scroll, new LinearLayout.LayoutParams(-1, height));
+        dialog.setContentView(body);
+        dialog.setOnDismissListener(v -> appDialogs.remove(dialog));
+        showCompactDialog(dialog, dp(400));
+    }
 
     private void syncHideAchievementBadgesState(ProfileResult rendered, boolean hide) {
         if (rendered != null) rendered.hideAchievementBadges = hide;
@@ -10673,6 +11937,12 @@ public class MainActivity extends Activity {
     }
 
     private void renderBadgePage(LinearLayout content, ArrayList<JSONObject> list, int page, int per) {
+        renderBadgePage(content, list, page, per, HabbodexProfilePage.Rarity.ANY);
+    }
+
+    private void renderBadgePage(LinearLayout content, ArrayList<JSONObject> list, int page, int per,
+                                 HabbodexProfilePage.Rarity selectedRarity) {
+        profileGridBadgeTutorialRows.clear();
         if (list == null || list.isEmpty()) {
             content.addView(centerNote(t(R.string.no_badges_found)));
             return;
@@ -10689,6 +11959,7 @@ public class MainActivity extends Activity {
                 row.setOrientation(LinearLayout.HORIZONTAL);
                 row.setGravity(Gravity.CENTER);
                 content.addView(row, lp(-1, dp(60), 0, 0, 0, 8));
+                profileGridBadgeTutorialRows.add(row);
             }
 
             JSONObject badgeObj = list.get(i);
@@ -10697,7 +11968,6 @@ public class MainActivity extends Activity {
             FrameLayout cell = new FrameLayout(this);
             cell.setPadding(0, 0, 0, 0);
             cell.setBackgroundColor(Color.TRANSPARENT);
-            cell.setClickable(true);
 
             ImageView img = new ImageView(this);
             img.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -10716,7 +11986,11 @@ public class MainActivity extends Activity {
                 cell.addView(newBadge, nlp);
             }
 
-            cell.setOnClickListener(v -> showBadgeDialog(badgeObj));
+            if (!code.isEmpty()) {
+                String label = firstText(badgeObj, "name", "badgeName");
+                cell.setContentDescription(label.isEmpty() ? code : label);
+                cell.setOnClickListener(v -> showBadgeDialog(badgeObj, selectedRarity));
+            }
 
             LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(0, dp(54), 1);
             cp.leftMargin = dp(2);
@@ -10767,15 +12041,15 @@ public class MainActivity extends Activity {
                 : role == GroupMetadata.ADMIN ? R.string.group_role_admin : R.string.group_role_member);
     }
 
-    private ImageView groupMetadataIcon(int resource, String description) {
+    private ImageView groupMetadataIcon(String symbol, int tint, String description) {
         ImageView icon = new ImageView(this);
         icon.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        icon.setImageDrawable(new ToxicIcons(symbol, tint));
+        icon.setBackground(round(mixColor(subtleSurfaceColor(), tint, lightTheme ? .09f : .15f),
+                dp(8), Color.TRANSPARENT, 0));
+        icon.setPadding(dp(4), dp(4), dp(4), dp(4));
         icon.setContentDescription(description);
-        // Automatic decoding also plays animated GIFs when original assets are supplied.
-        // Bundled icons must be decoded again after an APK replaces the resource files.
-        Glide.with(this).load(resource)
-                .diskCacheStrategy(DiskCacheStrategy.NONE)
-                .override(dp(40), dp(36)).into(icon);
+        if (Build.VERSION.SDK_INT >= 26) icon.setTooltipText(description);
         return icon;
     }
 
@@ -10791,8 +12065,8 @@ public class MainActivity extends Activity {
                         : (lightTheme ? Color.rgb(220,220,220) : Color.argb(24,255,255,255)),
                 1
         ));
-        // O conteúdo tem a mesma altura do emblema; nenhum texto faz o card crescer.
-        row.setLayoutParams(lp(-1, dp(76), 0, 0, 0, 10));
+        row.setMinimumHeight(dp(86));
+        row.setLayoutParams(lp(-1, -2, 0, 0, 0, 10));
 
         ImageView img = new ImageView(this);
         img.setScaleType(ImageView.ScaleType.FIT_CENTER);
@@ -10806,53 +12080,43 @@ public class MainActivity extends Activity {
         LinearLayout txt = new LinearLayout(this);
         txt.setOrientation(LinearLayout.VERTICAL);
         txt.setGravity(Gravity.TOP);
-        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, dp(58), 1);
+        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, -2, 1);
         tp.leftMargin = dp(10);
         row.addView(txt, tp);
 
         String groupNameText = firstText(g,"name","groupName");
         String shownName = groupNameText.isEmpty() ? t(R.string.group_fallback) : groupNameText;
-        int nameSize = shownName.length() > 52 ? 10 : shownName.length() > 34 ? 11
-                : shownName.length() > 22 ? 12 : 14;
-        TextView groupName = habboText(shownName, nameSize, true);
-        groupName.setIncludeFontPadding(false);
-        groupName.setSingleLine(true);
-        groupName.setEllipsize(TextUtils.TruncateAt.END);
-        txt.addView(groupName, lp(-1, dp(17), 0, 0, 0, 1));
+        TextView groupName = habboText(shownName, 14, true);
+        groupName.setIncludeFontPadding(true);
+        txt.addView(groupName, lp(-1, -2, 0, 0, 0, 0));
 
         String desc = firstText(g,"description","desc");
-        if(!desc.isEmpty()) {
-            int descSize = desc.length() > 110 ? 8 : desc.length() > 62 ? 9 : 10;
-            TextView gd = habboText(desc, descSize, false);
-            gd.setIncludeFontPadding(false);
+        if (!desc.isEmpty()) {
+            TextView gd = habboText(desc, 11, false);
+            gd.setIncludeFontPadding(true);
             gd.setTextColor(lightTheme ? Color.rgb(68,68,72) : Color.argb(220,255,255,255));
-            gd.setMaxLines(2);
-            gd.setEllipsize(TextUtils.TruncateAt.END);
-            gd.setGravity(Gravity.TOP);
-            gd.setLineSpacing(0, 0.94f);
-            txt.addView(gd, new LinearLayout.LayoutParams(-1, 0, 1f));
-        } else {
-            Space flexibleSpace = new Space(this);
-            txt.addView(flexibleSpace, new LinearLayout.LayoutParams(-1, 0, 1f));
+            gd.setLineSpacing(dp(1), 1f);
+            txt.addView(gd, lp(-1, -2, 0, 2, 0, 0));
         }
 
-        // Rodapé compacto e alinhado à base do emblema: acesso e função lado a lado.
         LinearLayout meta = new LinearLayout(this);
-        meta.setOrientation(LinearLayout.HORIZONTAL);
         meta.setGravity(Gravity.CENTER_VERTICAL);
-        txt.addView(meta, new LinearLayout.LayoutParams(-1, dp(18)));
+        txt.addView(meta, lp(-1, dp(26), 0, 6, 0, 0));
 
-        int accessKind = GroupMetadata.access(g);
-        if (accessKind != GroupMetadata.UNKNOWN) {
-            int resource = accessKind == GroupMetadata.OPEN ? R.raw.open
-                    : accessKind == GroupMetadata.REQUEST ? R.raw.exclusive : R.raw.closed;
-            meta.addView(groupMetadataIcon(resource, groupAccessLabel(g)), new LinearLayout.LayoutParams(dp(20), dp(18)));
+        int access = GroupMetadata.access(g);
+        if (access != GroupMetadata.UNKNOWN) {
+            String symbol = access == GroupMetadata.OPEN ? "unlock"
+                    : access == GroupMetadata.REQUEST ? "key" : "lock";
+            meta.addView(groupMetadataIcon(symbol, groupAccessTextColor(g), groupAccessLabel(g)),
+                    new LinearLayout.LayoutParams(dp(26), dp(26)));
         }
         meta.addView(new Space(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        int roleKind = GroupMetadata.role(g);
-        int roleResource = roleKind == GroupMetadata.OWNER ? R.raw.owner
-                : roleKind == GroupMetadata.ADMIN ? R.raw.admin : R.raw.member;
-        meta.addView(groupMetadataIcon(roleResource, groupUserRoleLabel(g)), new LinearLayout.LayoutParams(dp(20), dp(18)));
+        int role = GroupMetadata.role(g);
+        String roleSymbol = role == GroupMetadata.OWNER ? "crown"
+                : role == GroupMetadata.ADMIN ? "shield" : "member";
+        int roleTint = role == GroupMetadata.MEMBER ? themeMutedColor() : accentTextColor();
+        meta.addView(groupMetadataIcon(roleSymbol, roleTint, groupUserRoleLabel(g)),
+                new LinearLayout.LayoutParams(dp(26), dp(26)));
         return row;
     }
 
@@ -10863,6 +12127,7 @@ public class MainActivity extends Activity {
         resultWrap.addView(c, lp(-1, -2, 0, 0, 0, sectionSpacing()));
         if (showTitle && title != null) {
             TextView t = habboText(title + " (" + formatCount(count) + ")", 19, true);
+            t.setIncludeFontPadding(true);
             t.setTextColor(primaryTextColor());
             t.setLetterSpacing(-.01f);
             c.addView(t, lp(-1, -2, 0, 0, 0, 14));
@@ -10896,6 +12161,7 @@ public class MainActivity extends Activity {
                 19,
                 true
         );
+        t.setIncludeFontPadding(true);
         t.setTextColor(primaryTextColor());
         t.setLetterSpacing(-.01f);
         header.addView(t, new LinearLayout.LayoutParams(0, -2, 1));
@@ -10910,9 +12176,9 @@ public class MainActivity extends Activity {
             header.addView(more, mp);
 
             if (loading) {
-                more.setBackground(grad(dp(7), purple2, purple));
-                ProgressBar pb = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
-                if (Build.VERSION.SDK_INT >= 21) pb.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(Color.WHITE));
+                more.setBackground(accentButtonBackground(dp(7)));
+                ProgressBar pb = loadingSpinner(android.R.attr.progressBarStyleSmall);
+                pb.setIndeterminateTintList(ColorStateList.valueOf(primaryTextColor()));
                 FrameLayout.LayoutParams pp = new FrameLayout.LayoutParams(dp(14), dp(14), Gravity.CENTER);
                 more.addView(pb, pp);
             } else if (action != null) {
@@ -10920,7 +12186,8 @@ public class MainActivity extends Activity {
             }
         }
 
-        c.addView(header, lp(-1, dp(38), 0, 0, 0, 12));
+        header.setMinimumHeight(dp(38));
+        c.addView(header, lp(-1, -2, 0, 0, 0, 12));
         return c;
     }
 
@@ -10964,77 +12231,96 @@ public class MainActivity extends Activity {
     private void scheduleSuggestions(String raw) {
         final String q = raw == null ? "" : raw.trim();
         final String hotel = normalizeHotelKey(currentHotelKey);
-        if (suggestionDebounceTask != null) {
-            uiHandler.removeCallbacks(suggestionDebounceTask);
-            suggestionDebounceTask = null;
-        }
-        suggestionRequestId++;
-        final int requestId = suggestionRequestId;
+        final Dialog dialog = profileSearchDialog;
+        cancelSuggestionWork();
+        final int requestId = ++suggestionRequestId;
         suggestionsBox.removeAllViews();
         setSuggestionsVisible(false);
 
-        if (suppressSuggestions || searchInProgress || searchInput == null || !searchInput.hasFocus()) return;
-        if (q.length() < 2) return;
+        if (q.length() < 2 || !isCurrentSuggestionRequest(dialog, requestId, q, hotel)) return;
 
         suggestionDebounceTask = () -> {
-            if (requestId != suggestionRequestId || suppressSuggestions || searchInProgress
-                    || searchInput == null || !searchInput.hasFocus()
-                    || !q.equals(searchInput.getText().toString().trim())
-                    || !hotel.equals(normalizeHotelKey(currentHotelKey))) return;
+            if (!isCurrentSuggestionRequest(dialog, requestId, q, hotel)) return;
 
             // O indicador só aparece depois da pausa de digitação. Assim a lista
             // não pisca e nenhuma chamada é iniciada enquanto o nick muda.
-            showSuggestionsLoading();
-            executor.execute(() -> {
+            suggestionsScroll.scrollTo(0, 0);
+            renderLiveSuggestions(q, Collections.emptyList(), true);
+            suggestionFetchTask = executor.submit(() -> {
                 if (requestId != suggestionRequestId) return;
-                ArrayList<JSONObject> suggestions = fetchLiveNickSuggestions(q, hotel);
-                runOnUiThread(() -> {
-                    if (requestId == suggestionRequestId && !suppressSuggestions
-                            && !searchInProgress && searchInput != null
-                            && searchInput.hasFocus()
-                            && q.equals(searchInput.getText().toString().trim())
-                            && hotel.equals(normalizeHotelKey(currentHotelKey))) {
-                        renderLiveSuggestions(q, suggestions);
+                fetchLiveNickSuggestions(q, hotel, (suggestions, loading) -> runOnUiThread(() -> {
+                    if (isCurrentSuggestionRequest(dialog, requestId, q, hotel)) {
+                        renderLiveSuggestions(q, suggestions, loading);
                     }
-                });
+                }));
             });
         };
         uiHandler.postDelayed(suggestionDebounceTask, SUGGESTION_DEBOUNCE_MS);
     }
 
-    private void showSuggestionsLoading() {
-        suggestionsBox.removeAllViews();
-        setSuggestionsVisible(true);
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        row.setPadding(dp(12), dp(10), dp(12), dp(10));
-        row.setBackground(round(lightTheme ? Color.rgb(248,248,250) : Color.argb(22,255,255,255), dp(14), lightTheme ? Color.rgb(222,222,226) : Color.argb(30,255,255,255), 1));
-
-        ProgressBar pb = new ProgressBar(this);
-        pb.setIndeterminate(true);
-        if (Build.VERSION.SDK_INT >= 21) pb.setIndeterminateTintList(ColorStateList.valueOf(purple));
-        row.addView(pb, new LinearLayout.LayoutParams(dp(28), dp(28)));
-
-        TextView tv = text(t(R.string.loading_suggestions), 13, lightTheme ? Color.rgb(70,70,70) : Color.argb(220,255,255,255), true);
-        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, -2, 1);
-        tp.leftMargin = dp(10);
-        row.addView(tv, tp);
-
-        suggestionsBox.addView(row, lp(-1, -2, 0, 0, 0, 8));
-        setSuggestionsHeight(58);
+    private boolean isCurrentSuggestionRequest(Dialog dialog, int requestId, String query, String hotel) {
+        return !activityDestroyed && requestId == suggestionRequestId && dialog != null
+                && profileSearchDialog == dialog && dialog.isShowing() && !suppressSuggestions
+                && !searchInProgress && searchInput != null
+                && query.equals(searchInput.getText().toString().trim())
+                && hotel.equals(normalizeHotelKey(currentHotelKey));
     }
 
-    private void renderLiveSuggestions(String query, ArrayList<JSONObject> list) {
-        suggestionsBox.removeAllViews();
-        if (list == null || list.isEmpty()) { setSuggestionsVisible(false); return; }
+    private void cancelSuggestionWork() {
+        if (suggestionDebounceTask != null) uiHandler.removeCallbacks(suggestionDebounceTask);
+        suggestionDebounceTask = null;
+        if (suggestionFetchTask != null) suggestionFetchTask.cancel(true);
+        suggestionFetchTask = null;
+    }
+
+    private void renderLiveSuggestions(String query, List<JSONObject> list, boolean loading) {
+        if (list.isEmpty() && !loading) {
+            suggestionsBox.removeAllViews();
+            setSuggestionsVisible(false);
+            return;
+        }
         setSuggestionsVisible(true);
-        TextView title = text(t(R.string.suggestions), 12, Color.argb(210,255,255,255), true);
-        suggestionsBox.addView(title, lp(-1, -2, 2, 2, 2, 6));
-        int count = Math.min(list.size(), 8);
-        for (int i=0; i<count; i++) suggestionsBox.addView(suggestionRow(query, list.get(i), true));
-        setSuggestionsHeight(34 + (count * 76));
+        View heading = suggestionsBox.getChildCount() == 0 ? addSuggestionsHeading() : suggestionsBox.getChildAt(0);
+        heading.setContentDescription(loading ? t(R.string.loading_suggestions) : null);
+        int count = Math.min(list.size(), SUGGESTION_LIMIT);
+        for (int i = 0; i < count; i++) {
+            JSONObject account = list.get(i);
+            String signature = account.toString();
+            int position = i + 1;
+            View current = suggestionsBox.getChildAt(position);
+            if (current != null) {
+                if (signature.equals(current.getTag())) continue;
+                suggestionsBox.removeViewAt(position);
+            }
+            LinearLayout row = suggestionRow(query, account, true);
+            row.setTag(signature);
+            suggestionsBox.addView(row, position);
+        }
+        int placeholders = loading ? (count == 0 ? 3 : 1) : 0;
+        int children = 1 + count + placeholders;
+        int existing = suggestionsBox.getChildCount();
+        if (existing > children) suggestionsBox.removeViews(children, existing - children);
+        for (int i = existing; i < children; i++) addSuggestionSkeleton(i - count - 1);
+        setSuggestionsHeight(34 + ((count + placeholders) * 76));
+    }
+
+    private void addSuggestionSkeleton(int index) {
+        LinearLayout row = suggestionSurface(true, false);
+        row.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+        row.addView(skeletonBlock(dp(44), dp(44), dp(14)));
+        LinearLayout labels = new LinearLayout(this);
+        labels.setOrientation(LinearLayout.VERTICAL);
+        labels.addView(skeletonBlock(dp(100 + index * 18), dp(13), dp(6)));
+        labels.addView(skeletonBlock(dp(61), dp(8), dp(5)), lp(dp(61), dp(8), 0, 7, 0, 0));
+        row.addView(labels, lp(-2, -2, 12, 0, 0, 0));
+        suggestionsBox.addView(row);
+    }
+
+    private TextView addSuggestionsHeading() {
+        TextView title = text(t(R.string.suggestions), 14, themeMutedColor(), true);
+        title.setIncludeFontPadding(true);
+        suggestionsBox.addView(title, lp(-1, -2, 2, 5, 2, 8));
+        return title;
     }
 
     private ArrayList<JSONObject> fetchPreviousNickSuggestions(String query) {
@@ -11044,13 +12330,107 @@ public class MainActivity extends Activity {
         } catch(Exception e) { return new ArrayList<>(); }
     }
 
-    private ArrayList<JSONObject> fetchLiveNickSuggestions(String query, String hotelKey) {
-        ArrayList<JSONObject> out = new ArrayList<>();
-        String q = query == null ? "" : query.trim();
-        if (q.length() < 2) return out;
-        String hotel = normalizeHotelKey(hotelKey);
-        if (hotel.isEmpty()) hotel = normalizeHotelKey(currentHotelKey);
-        String cacheKey = hotel + ":" + normalizeNickKey(q);
+    private void fetchLiveNickSuggestions(String query, String hotel,
+                                          java.util.function.BiConsumer<ArrayList<JSONObject>, Boolean> publish) {
+        String cacheKey = hotel + ":" + normalizeNickKey(query);
+        ArrayList<JSONObject> official = cachedSuggestions(cacheKey);
+        if (official == null) {
+            PresenceRepository.Result response = publicUsersRepository.fetch(hotel, "", query);
+            official = new ArrayList<>();
+            if (response.profile != null) official.add(response.profile);
+            if (Thread.currentThread().isInterrupted()) return;
+            if (response.profile != null || response.notFound) cacheSuggestions(cacheKey, official);
+        }
+
+        if (Thread.currentThread().isInterrupted()) return;
+        String supplementKey = "dex:" + cacheKey;
+        ArrayList<JSONObject> supplement = debugHabbodexEnabled ? cachedSuggestions(supplementKey) : null;
+        if (supplement == null && debugHabbodexEnabled && SystemClock.elapsedRealtime() >= habbodexRateLimitedUntilMs) {
+            if (!official.isEmpty()) publish.accept(official, true);
+            supplement = fetchSupplementarySuggestions(query, hotel, supplementKey);
+        }
+        publish.accept(debugHabbodexEnabled && supplement != null
+                ? mergeLiveSuggestions(official, supplement) : official, false);
+    }
+
+    private ArrayList<JSONObject> fetchSupplementarySuggestions(String query, String hotel, String cacheKey) {
+        String url = habbodexSuggestUrl(query, hotel);
+        for (int attempt = 0; attempt < 2; attempt++) {
+            if (!debugHabbodexEnabled || Thread.currentThread().isInterrupted()
+                    || SystemClock.elapsedRealtime() < habbodexRateLimitedUntilMs) return null;
+            ArrayList<JSONObject> cached = cachedSuggestions(cacheKey);
+            if (cached != null) return cached;
+            try {
+                Object payload = fetchHabbodexViaWebViewOnce(url, HabbodexRequest.SUGGESTIONS);
+                ArrayList<JSONObject> suggestions = usableLiveSuggestions(payload, hotel);
+                if (suggestions != null && !Thread.currentThread().isInterrupted()) cacheSuggestions(cacheKey, suggestions);
+                return suggestions;
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+                return null;
+            } catch (TimeoutException timedOut) {
+                AppDiagnostics.failure("account_suggestions", timedOut);
+            } catch (JsonHttpClient.HttpFailure failure) {
+                AppDiagnostics.failure("account_suggestions", failure);
+                if (failure.status != 0 && failure.status != 502 && failure.status != 504) return null;
+            } catch (Exception unavailable) {
+                AppDiagnostics.failure("account_suggestions", unavailable);
+                return null;
+            }
+        }
+        return null;
+    }
+
+    private ArrayList<JSONObject> mergeLiveSuggestions(ArrayList<JSONObject> official, ArrayList<JSONObject> supplement) {
+        if (official.isEmpty()) return supplement;
+        JSONObject exact = official.get(0);
+        String officialId = suggestionId(exact);
+        String officialName = firstText(exact, "name", "username", "habboName");
+        ArrayList<JSONObject> result = new ArrayList<>(official);
+        for (JSONObject candidate : supplement) {
+            String candidateId = suggestionId(candidate);
+            String candidateName = firstText(candidate, "name", "username", "habboName");
+            boolean sameName = officialName.equalsIgnoreCase(candidateName);
+            boolean sameId = !officialId.isEmpty() && officialId.equals(candidateId);
+            if (sameId || (sameName && candidateId.isEmpty())) {
+                JSONObject enriched = copyJsonObject(result.get(0));
+                if (enriched == null) continue;
+                if (firstText(enriched, "figureString", "figure", "look").isEmpty()) {
+                    putIfMissing(enriched, "figureString", firstText(candidate, "figureString", "figure", "look"));
+                }
+                JSONArray previousNames = findNamedListDeep(candidate, "previousNames", 0);
+                if (previousNames != null && previousNames.length() > 0
+                        && isMissingJsonValue(enriched.opt("previousNames"))) {
+                    try { enriched.put("previousNames", previousNames); } catch (JSONException ignored) {}
+                }
+                result.set(0, enriched);
+            } else if (!sameName && result.size() < SUGGESTION_LIMIT) {
+                result.add(candidate);
+            }
+        }
+        return result;
+    }
+
+    private ArrayList<JSONObject> usableLiveSuggestions(Object payload, String hotel) throws JSONException {
+        if (!HabbodexProfilePage.isSuggestionResponse(payload)) return null;
+        JSONObject response = payload instanceof JSONArray ? new JSONObject().put("data", payload)
+                : unwrap((JSONObject) payload);
+        ArrayList<JSONObject> accounts = new ArrayList<>();
+        Set<String> added = new HashSet<>();
+        for (JSONObject user : extractSuggestionUsers(response)) {
+            String name = firstText(user, "name", "username", "habboName");
+            String rawHotel = firstText(user, "hotel");
+            String key = stableSuggestionKey(user);
+            if (name.isEmpty() || HabbodexProfilePage.hasProviderError(user)
+                    || (!rawHotel.isEmpty() && !normalizeHotelKey(rawHotel).equals(hotel))
+                    || !added.add(key)) continue;
+            accounts.add(user);
+            if (accounts.size() == SUGGESTION_LIMIT) break;
+        }
+        return accounts;
+    }
+
+    private ArrayList<JSONObject> cachedSuggestions(String cacheKey) {
         long now = SystemClock.elapsedRealtime();
         CachedSuggestionResult cached = suggestionResultCache.get(cacheKey);
         if (cached != null) {
@@ -11063,18 +12443,12 @@ public class MainActivity extends Activity {
             suggestionResultCache.remove(cacheKey, cached);
         }
 
-        String url = "https://" + hotelDomain(hotel)
-                + "/api/public/users?name=" + enc(q);
-        JSONObject official = validProfileObject(
-                tryJson(url)
-        );
-        if (official != null) out.add(official);
+        return null;
+    }
+
+    private void cacheSuggestions(String cacheKey, ArrayList<JSONObject> items) {
         trimSuggestionCacheIfNeeded();
-        suggestionResultCache.put(
-                cacheKey,
-                new CachedSuggestionResult(out, SystemClock.elapsedRealtime())
-        );
-        return out;
+        suggestionResultCache.put(cacheKey, new CachedSuggestionResult(items, SystemClock.elapsedRealtime()));
     }
 
     private void trimSuggestionCacheIfNeeded() {
@@ -11113,9 +12487,13 @@ public class MainActivity extends Activity {
     }
 
     private String stableSuggestionKey(JSONObject user) {
-        String id = firstText(user, "uniqueId", "id", "habboId");
+        String id = suggestionId(user);
         if (!id.isEmpty()) return id;
         return normalizeNickKey(firstText(user, "name", "username", "habboName"));
+    }
+
+    private String suggestionId(JSONObject user) {
+        return normalizeNickKey(firstText(user, "uniqueId", "habboUniqueId", "id", "habboId"));
     }
 
     private JSONObject getExactPreviousNameMatch(JSONObject user, String query) {
@@ -11128,49 +12506,106 @@ public class MainActivity extends Activity {
     }
 
     private LinearLayout suggestionRow(String query, JSONObject user, boolean compact) {
-        LinearLayout row = new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL); row.setGravity(Gravity.CENTER_VERTICAL); row.setPadding(dp(10), dp(8), dp(10), dp(8));
-        row.setBackground(round(lightTheme ? Color.rgb(250,250,250) : Color.argb(24,255,255,255), dp(14), lightTheme ? Color.rgb(220,220,220) : Color.argb(30,255,255,255), 1));
-        row.setLayoutParams(lp(-1, compact ? dp(68) : dp(82), 0, 0, 0, 8));
-        FrameLayout headWrap = new FrameLayout(this);
-        row.addView(headWrap, new LinearLayout.LayoutParams(dp(compact?50:58), dp(compact?54:62)));
-        ImageView head = new ImageView(this);
-        head.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        headWrap.addView(head, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
-
         String name = firstText(user, "name", "username", "habboName");
         String fig = firstText(user, "figureString", "figure", "look");
         String uniqueId = firstText(user, "uniqueId", "id", "habboId");
-        loadHeadImageForKnownProfile(head, fig, uniqueId, name, currentHotelKey);
+        String suggestedHotel = normalizeHotelKey(firstText(user, "hotel"));
+        String hotel = suggestedHotel.isEmpty() ? currentHotelKey : suggestedHotel;
+        String term = query.trim();
+        boolean exact = name.equalsIgnoreCase(term);
+        LinearLayout row = suggestionSurface(compact, exact);
+        row.setFocusable(true);
+        FrameLayout headWrap = new FrameLayout(this);
+        headWrap.setBackground(round(mixColor(subtleSurfaceColor(), purple, lightTheme ? .13f : .22f),
+                dp(14), Color.TRANSPARENT, 0));
+        int avatarSize = dp(compact ? 44 : 50);
+        row.addView(headWrap, new LinearLayout.LayoutParams(avatarSize, avatarSize));
+        ImageView head = new ImageView(this);
+        head.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        head.setPadding(dp(2), 0, dp(2), 0);
+        headWrap.addView(head, new FrameLayout.LayoutParams(-1, -1, Gravity.CENTER));
+        loadHeadImageForKnownProfile(head, fig, uniqueId, name, hotel);
 
-        if (optBoolAny(user, false, "online", "isOnline")) {
-            IconView dot = new IconView(this, "dot");
-            FrameLayout.LayoutParams dpv = new FrameLayout.LayoutParams(dp(16), dp(16), Gravity.RIGHT | Gravity.TOP);
-            dpv.topMargin = dp(2);
-            dpv.rightMargin = dp(2);
+        Boolean online = optBoolNullable(user, "online", "isOnline");
+        if (Boolean.TRUE.equals(online)) {
+            View dot = new View(this);
+            dot.setBackground(round(Color.rgb(70, 196, 133), dp(999), dialogFillColor(), dp(2)));
+            FrameLayout.LayoutParams dpv = new FrameLayout.LayoutParams(dp(13), dp(13), Gravity.END | Gravity.BOTTOM);
             headWrap.addView(dot, dpv);
         }
         JSONObject previous = getExactPreviousNameMatch(user, query);
         String oldName = previous == null ? "" : firstText(previous, "name", "oldName", "username");
         String changed = previous == null ? "" : niceDate(firstText(previous, "changedAt", "date", "timestamp", "createdAt"));
-        LinearLayout texts = new LinearLayout(this); texts.setOrientation(LinearLayout.VERTICAL); LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, -2, 1); tp.leftMargin = dp(10); row.addView(texts, tp);
-        TextView nm = habboText(name, compact ? 15 : 17, true); nm.setMaxLines(1); nm.setEllipsize(TextUtils.TruncateAt.END); texts.addView(nm);
-        if (previous != null && !oldName.isEmpty()) {
-            TextView old = habboText(t(R.string.old_nick) + ": " + oldName, compact ? 12 : 13, false); old.setMaxLines(1); old.setEllipsize(TextUtils.TruncateAt.END); texts.addView(old);
-            if (!changed.isEmpty() && !"—".equals(changed)) texts.addView(text(t(R.string.changed_at) + ": " + changed, compact ? 11 : 12, muted, false));
+        LinearLayout texts = new LinearLayout(this);
+        texts.setOrientation(LinearLayout.VERTICAL);
+        LinearLayout.LayoutParams labels = new LinearLayout.LayoutParams(0, -2, 1);
+        labels.setMarginStart(dp(12));
+        row.addView(texts, labels);
+
+        TextView nm = habboText(name, compact ? 16 : 17, true);
+        int match = name.toLowerCase(Locale.ROOT).indexOf(term.toLowerCase(Locale.ROOT));
+        if (!term.isEmpty() && match >= 0 && match + term.length() <= name.length()) {
+            SpannableString highlighted = new SpannableString(name);
+            highlighted.setSpan(new android.text.style.ForegroundColorSpan(accentTextColor()), match,
+                    match + term.length(), Spanned.SPAN_EXCLUSIVE_EXCLUSIVE);
+            nm.setText(highlighted);
         }
-        TextView arrow = text("›", compact ? 24 : 28, Color.WHITE, true); row.addView(arrow, new LinearLayout.LayoutParams(dp(26), -1));
-        row.setOnClickListener(v -> openProfileReference(name, uniqueId, fig, currentHotelKey));
+        nm.setIncludeFontPadding(true);
+        texts.addView(nm);
+        if (previous != null && !oldName.isEmpty()) {
+            TextView old = habboText(t(R.string.old_nick) + " · " + oldName, 12, false);
+            old.setTextColor(themeMutedColor());
+            old.setIncludeFontPadding(true);
+            texts.addView(old);
+            if (!changed.isEmpty() && !"—".equals(changed)) {
+                TextView updated = text(changed, 11, themeMutedColor(), false);
+                updated.setIncludeFontPadding(true);
+                texts.addView(updated);
+            }
+        } else if (online != null) {
+            int statusColor = online ? mixColor(Color.rgb(70, 196, 133), primaryTextColor(), lightTheme ? .65f : .15f)
+                    : themeMutedColor();
+            TextView status = text(t(online ? R.string.online : R.string.offline), 12, statusColor, false);
+            status.setIncludeFontPadding(true);
+            texts.addView(status);
+        }
+        String lastAccess = niceDate(firstText(user, "lastAccessTime", "lastLoginTime", "lastOnline", "lastVisit"));
+        if (!lastAccess.isEmpty() && !"—".equals(lastAccess)) {
+            TextView access = text(t(R.string.last_access) + " · " + lastAccess, 11, themeMutedColor(), false);
+            access.setIncludeFontPadding(true);
+            texts.addView(access);
+        }
+        ImageView arrow = new ImageView(this);
+        arrow.setPadding(dp(7), dp(7), dp(7), dp(7));
+        arrow.setImageDrawable(new ToxicIcons("arrow", exact ? accentTextColor() : themeMutedColor()));
+        arrow.setBackground(round(subtleSurfaceColor(), dp(11), Color.TRANSPARENT, 0));
+        arrow.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        row.addView(arrow, lp(dp(30), dp(30), 6, 0, 0, 0));
+        row.setOnClickListener(v -> openProfileReference(name, uniqueId, fig, hotel));
+        return row;
+    }
+
+    private LinearLayout suggestionSurface(boolean compact, boolean exact) {
+        LinearLayout row = new LinearLayout(this);
+        row.setGravity(Gravity.CENTER_VERTICAL);
+        row.setPadding(dp(10), dp(8), dp(10), dp(8));
+        row.setMinimumHeight(dp(compact ? 64 : 76));
+        int surface = exact ? mixColor(dialogFillColor(), purple, lightTheme ? .08f : .12f) : dialogFillColor();
+        int stroke = exact ? mixColor(dialogStrokeColor(), purple, .55f) : dialogStrokeColor();
+        row.setBackground(ripple(round(surface, dp(16), stroke, 1)));
+        row.setLayoutParams(lp(-1, -2, 0, 0, 0, 7));
         return row;
     }
 
     private void showNotFoundState(String nick, ArrayList<JSONObject> suggestions) {
-        startScreenVisible = false;
+        setStartScreenVisible(false);
 
         resultWrap.removeAllViews();
         LinearLayout c = sectionCard(null, 0, false);
         c.setPadding(dp(18), dp(18), dp(18), dp(18));
         TextView title = habboText(t(R.string.no_profile_found), 22, true); title.setGravity(Gravity.CENTER); c.addView(title, lp(-1,-2,0,0,0,8));
         TextView body = text(tr(R.string.not_found_body, nick), 14, muted, false); body.setGravity(Gravity.CENTER); body.setLineSpacing(dp(2),1f); c.addView(body, lp(-1,-2,0,0,0,14));
+        if (!habbodexAvailable) return;
         if (suggestions != null && !suggestions.isEmpty()) {
             TextView st = habboText(t(R.string.old_nick_suggestions_title), 17, true); c.addView(st, lp(-1,-2,0,0,0,10));
             for (JSONObject user : suggestions) c.addView(suggestionRow(nick, user, false));
@@ -11198,9 +12633,8 @@ public class MainActivity extends Activity {
     }
 
     private void showError(String msg) {
-        profilePrimaryProgressAnchor = null;
         updateFloatingProfileProgressIndicators();
-        startScreenVisible = false;
+        setStartScreenVisible(false);
 
         resultWrap.removeAllViews();
         LinearLayout c = sectionCard(t(R.string.error_title), 0, false);
@@ -11228,46 +12662,28 @@ public class MainActivity extends Activity {
         progress.setVisibility(View.GONE);
         setStatusMessage(loading ? "" : message);
         if (loading) {
-            showLoadingSkeleton(message == null ? t(R.string.searching_profile) : message);
+            showLoadingSkeleton();
             animateProfileProgress(activeSearchToken, inlineProgressPct);
         }
-        if (!loading && !profileSectionsInProgress && !profileProgressFinishing) profilePrimaryProgressAnchor = null;
         if (!loading && !isProfileLoading()) uiHandler.post(this::openPendingNotificationProfile);
         updateFloatingProfileProgressIndicators();
     }
 
-    private void showInlineLoading(String message) {
-        inlineProgressMessage = message == null ? "" : message;
-        updateLoadingSkeletonProgress(activeSearchToken, inlineProgressPct);
-        setStatusMessage("");
-    }
-
-    private View inlineProgressBar(int pct) {
-        FrameLayout bar = new FrameLayout(this);
-        bar.setBackground(round(subtleSurfaceColor(), dp(999), Color.TRANSPARENT, 0));
-        View fill = new View(this);
-        fill.setBackground(grad(dp(999), purple2, purple));
-        fill.setPivotX(0);
-        fill.setScaleX(displayedProfileProgressPct / 100f);
-        bar.setTag(fill);
-        bar.addView(fill, new FrameLayout.LayoutParams(-1, -1));
-        profileProgressFills.put(fill, Boolean.TRUE);
-        return bar;
-    }
-
-    private void updateLoadingSkeletonProgress(int token, int pct) {
-        uiHandler.post(() -> {
-            if (!isActiveToken(token)) return;
-            for (TextView label : new ArrayList<>(profileProgressLabels.keySet())) {
-                if (label != null && !inlineProgressMessage.isEmpty()) label.setText(inlineProgressMessage);
-            }
-            animateProfileProgress(token, pct);
-        });
+    private void postProfileProgress(int token, int pct) {
+        uiHandler.post(() -> animateProfileProgress(token, pct));
     }
 
     private void animateProfileProgress(int token, int pct) {
         if (!isActiveToken(token)) return;
         float target = Math.max(displayedProfileProgressPct, Math.min(100, Math.max(0, Math.max(pct, inlineProgressPct))));
+        if (!animationsEnabled()) {
+            if (profileProgressAnimator != null) profileProgressAnimator.cancel();
+            profileProgressAnimator = null;
+            profileProgressTarget = displayedProfileProgressPct = target;
+            updateFloatingProfileProgressIndicators();
+            if (target >= 99.9f) finishProfileProgressAnimation(token);
+            return;
+        }
         if (profileProgressAnimator != null && profileProgressAnimator.isRunning() && target <= profileProgressTarget) return;
         profileProgressTarget = target;
         if (profileProgressAnimator != null) profileProgressAnimator.cancel();
@@ -11282,9 +12698,6 @@ public class MainActivity extends Activity {
         animator.addUpdateListener(value -> {
             if (!isActiveToken(token)) return;
             displayedProfileProgressPct = (float) value.getAnimatedValue();
-            for (View fill : new ArrayList<>(profileProgressFills.keySet())) {
-                if (fill != null) fill.setScaleX(displayedProfileProgressPct / 100f);
-            }
             updateFloatingProfileProgressIndicators();
         });
         animator.addListener(new android.animation.AnimatorListenerAdapter() {
@@ -11301,41 +12714,7 @@ public class MainActivity extends Activity {
         if (!isActiveToken(token) || searchInProgress || profileSectionsInProgress || !profileProgressFinishing) return;
         profileProgressFinishing = false;
         inlineProgressMessage = "";
-        if (activeRenderedProfile != null) renderProfile(activeRenderedProfile);
         updateFloatingProfileProgressIndicators();
-    }
-
-    private LinearLayout loadingProgressCard(String message, int pct) {
-        LinearLayout card = card(dp(18));
-        card.setOrientation(LinearLayout.VERTICAL);
-        card.setPadding(dp(14), dp(12), dp(14), dp(12));
-
-        LinearLayout row = new LinearLayout(this);
-        row.setOrientation(LinearLayout.HORIZONTAL);
-        row.setGravity(Gravity.CENTER_VERTICAL);
-        card.addView(row, lp(-1, -2, 0, 0, 0, 10));
-
-        ProgressBar spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
-        if (Build.VERSION.SDK_INT >= 21) {
-            spinner.setIndeterminateTintList(android.content.res.ColorStateList.valueOf(purple));
-        }
-        row.addView(spinner, new LinearLayout.LayoutParams(dp(30), dp(30)));
-
-        TextView tv = text(message == null ? t(R.string.generic_loading) : message, 13, primaryTextColor(), true);
-        profileProgressLabels.put(tv, Boolean.TRUE);
-        tv.setSingleLine(true);
-        tv.setEllipsize(TextUtils.TruncateAt.END);
-        LinearLayout.LayoutParams tp = new LinearLayout.LayoutParams(0, -2, 1);
-        tp.leftMargin = dp(10);
-        row.addView(tv, tp);
-
-        card.addView(inlineProgressBar(Math.max(8, pct)), lp(-1, dp(8), 0, 0, 0, 0));
-        return card;
-    }
-
-    private String loadingProfileAvatarUrl(String figure) {
-        String clean = figure == null || figure.trim().isEmpty() ? "hd-6295" : figure.trim();
-        return habboImagingUrl("/habbo-imaging/avatarimage?figure=" + enc(clean) + "&size=l&direction=2&head_direction=3&gesture=std&action=wav&headonly=0&img_format=png");
     }
 
     private void updateLoadingProfileFigureHint(final String figure, final int token) {
@@ -11346,32 +12725,15 @@ public class MainActivity extends Activity {
             if (!isActiveToken(token) || !searchInProgress) return;
             ImageView target = loadingProfileAvatarImage;
             if (target == null) return;
-            String url = loadingProfileAvatarUrl(clean);
-            try {
-                Glide.with(MainActivity.this).load(url).into(target);
-            } catch (Exception ex) {
-                loadImage(target, url);
-            }
+            loadAvatarImageKeepingCurrent(target, avatarFull(clean, 2));
         });
     }
 
-    private void showLoadingSkeleton(String message) {
+    private void showLoadingSkeleton() {
         resultWrap.removeAllViews();
         profileSectionsView = null;
         renderedSectionsKey = "";
-        LinearLayout progressCard = card(dp(22));
-        progressCard.setPadding(dp(sectionPadding()), dp(14), dp(sectionPadding()), dp(14));
-        TextView status = habboText(message, 14, false);
-        status.setTextColor(themeMutedColor());
-        progressCard.addView(status, lp(-1, -2, 0, 0, 0, 10));
-        loadingSkeletonProgressBar = (FrameLayout) inlineProgressBar(Math.max(0, Math.min(100, inlineProgressPct)));
-        profilePrimaryProgressAnchor = loadingSkeletonProgressBar;
-        progressCard.addView(loadingSkeletonProgressBar, lp(-1, dp(8), 0, 0, 0, 0));
-        loadingSkeletonProgressBar.post(this::updateFloatingProfileProgressIndicators);
-        resultWrap.addView(progressCard, lp(-1, -2, 0, 0, 0, sectionSpacing()));
-
         LinearLayout profile = card(dp(26));
-        profile.setTag("profile_skeleton");
         profile.setPadding(dp(sectionPadding()), dp(sectionPadding()), dp(sectionPadding()), dp(sectionPadding()));
         resultWrap.addView(profile, lp(-1, -2, 0, 0, 0, sectionSpacing()));
         FrameLayout avatar = new FrameLayout(this);
@@ -11387,27 +12749,13 @@ public class MainActivity extends Activity {
         favoriteParams.topMargin = dp(18); favoriteParams.rightMargin = dp(18);
         avatar.addView(favorite, favoriteParams);
         String figure = loadingProfileFigureHint == null ? "" : loadingProfileFigureHint.trim();
-        if (figure.isEmpty()) figure = "hd-6295";
-        String walkerUrl = loadingProfileAvatarUrl(figure);
-        try { Glide.with(this).load(walkerUrl).into(walker); }
-        catch (Exception error) { loadImage(walker, walkerUrl); }
+        walker.setImageResource(R.drawable.pre_load);
+        if (!figure.isEmpty()) loadAvatarImageKeepingCurrent(walker, avatarFull(figure, 2));
         View name = skeletonBlock(dp(158), dp(28), dp(10));
         LinearLayout.LayoutParams nameParams = lp(dp(158), dp(28), 0, 0, 0, 10);
         nameParams.gravity = Gravity.CENTER_HORIZONTAL;
         profile.addView(name, nameParams);
-        profile.addView(skeletonBlock(-1, dp(16), dp(8)), lp(-1, dp(16), 18, 0, 18, 14));
-
-        LinearLayout history = card(dp(22));
-        history.setPadding(dp(sectionPadding()), dp(sectionPadding()), dp(sectionPadding()), dp(sectionPadding()));
-        resultWrap.addView(history, lp(-1, -2, 0, 0, 0, sectionSpacing()));
-        history.addView(skeletonLine(dp(190), dp(22), false));
-        LinearLayout record = new LinearLayout(this);
-        record.setOrientation(LinearLayout.VERTICAL);
-        record.setPadding(dp(16), dp(16), dp(16), dp(16));
-        record.setBackground(round(subtleSurfaceColor(), dp(16), dialogStrokeColor(), 1));
-        record.addView(skeletonLine(-1, dp(18), false));
-        record.addView(skeletonBlock(dp(120), dp(12), dp(6)));
-        history.addView(record, lp(-1, -2, 0, 8, 0, 0));
+        profile.addView(skeletonBlock(-1, dp(16), dp(8)), lp(-1, dp(16), 18, 0, 18, 20));
 
         LinearLayout stats = card(dp(22));
         stats.setPadding(dp(6), dp(6), dp(6), dp(6));
@@ -11438,24 +12786,19 @@ public class MainActivity extends Activity {
         return v;
     }
 
+    private int skeletonFillColor() {
+        return lightTheme ? Color.rgb(223,227,235) : Color.rgb(43,48,60);
+    }
+
     private View skeletonBlock(int width, int height, int radius) {
         View v = new View(this);
-        v.setBackground(round(lightTheme ? Color.rgb(223,227,235) : Color.rgb(43,48,60), radius, Color.TRANSPARENT, 0));
-        v.setAlpha(0.72f);
-        v.animate().alpha(1f).setDuration(650).withEndAction(() -> v.animate().alpha(0.55f).setDuration(650).withEndAction(() -> pulseSkeleton(v)).start()).start();
+        v.setBackground(round(skeletonFillColor(), radius, Color.TRANSPARENT, 0));
         v.setLayoutParams(new LinearLayout.LayoutParams(width, height));
         return v;
     }
 
-    private void pulseSkeleton(View v) {
-        if (v == null || v.getWindowToken() == null) return;
-        v.animate().alpha(1f).setDuration(650).withEndAction(() -> {
-            if (v.getWindowToken() != null) v.animate().alpha(0.55f).setDuration(650).withEndAction(() -> pulseSkeleton(v)).start();
-        }).start();
-    }
-
     private void startFloating(View v) {
-        if (v == null) return;
+        if (v == null || !animationsEnabled()) return;
         v.setTranslationY(dp(5));
         v.animate().translationY(-dp(7)).setDuration(900).withEndAction(() -> {
             if (v.getWindowToken() != null) v.animate().translationY(dp(5)).setDuration(900).withEndAction(() -> startFloating(v)).start();
@@ -11467,10 +12810,10 @@ public class MainActivity extends Activity {
         return habbodexListUrl(uniqueId, endpoint, page, limit);
     }
 
-    private String habbodexFigureUrl(String figure) {
+    private String habbodexFigureUrl(String figure, String hotel) {
         return HABBODEX_FURNIDEX_API
                 + "?figureString=" + enc(figure)
-                + "&hotel=" + enc(habbodexHotelCode(currentHotelKey));
+                + "&hotel=" + enc(habbodexHotelCode(hotel));
     }
 
     private String habbodexListUrl(String uniqueId, String endpoint, int page, int limit) {
@@ -11490,10 +12833,7 @@ public class MainActivity extends Activity {
     }
 
     private String habbodexSuggestUrl(String name, String hotelKey) {
-        return HABBODEX_BASE
-                + "/habbos?name=" + enc(name)
-                + "&includePreviousNames=true"
-                + "&hotel=" + enc(habbodexHotelCode(hotelKey));
+        return HabbodexProfilePage.suggestionsUrl(name, habbodexHotelCode(hotelKey));
     }
 
     private JSONObject fetchDirectHabbodexSuggestions(String name) {
@@ -11604,11 +12944,22 @@ public class MainActivity extends Activity {
     }
 
     private JSONObject fetchDirectHabbodexProfile(String uniqueId) {
+        return fetchDirectHabbodexProfile(uniqueId, HabbodexRequest.DATA);
+    }
+
+    private JSONObject fetchDirectHabbodexProfile(String uniqueId, HabbodexRequest request) {
         String cleanId = uniqueId == null ? "" : uniqueId.trim();
         if (cleanId.isEmpty()) return null;
-        JSONObject profile = extractHabbodexProfilePayload(
-                unwrap(tryJson(habbodexProfileUrl(cleanId)))
-        );
+        String url = habbodexProfileUrl(cleanId);
+        Object response = request == HabbodexRequest.LOOKUP ? tryHabbodexLookup(url) : tryJson(url);
+        JSONObject profile = readHabbodexProfile(cleanId, response);
+        if (profile != null && request == HabbodexRequest.LOOKUP) setHabbodexAvailability(true);
+        return profile;
+    }
+
+    private JSONObject readHabbodexProfile(String cleanId, Object response) {
+        if (!(response instanceof JSONObject)) return null;
+        JSONObject profile = extractHabbodexProfilePayload(unwrap((JSONObject) response));
         if (profile == null || !isSameProfileId(cleanId, profile)) return null;
         // A coleção completa de emblemas não entra pelo payload de perfil; ela
         // usa a rota paginada /badges. selectedBadges permanece por ser pequena.
@@ -11835,7 +13186,9 @@ public class MainActivity extends Activity {
 
     private boolean isDirectHabbodexUrl(String u) {
         if (u == null) return false;
-        return u.startsWith(HABBODEX_BASE) || u.startsWith(ClothingDetails.API) || u.startsWith(HABBODEX_ROOMINFO_API + "/");
+        return u.startsWith(HABBODEX_BASE) || u.startsWith(ClothingDetails.API)
+                || u.startsWith(HABBODEX_ROOMINFO_API + "/") || u.startsWith(BadgeDetails.API)
+                || u.startsWith(HabbodexProfilePage.HOTEL_PHOTOS_BASE_URL);
     }
 
     private boolean isFiveMinuteJsonCacheUrl(String u) {
@@ -11927,48 +13280,214 @@ public class MainActivity extends Activity {
     }
 
     private boolean isHabbodexTemporarilyUnavailable() {
-        long until = habbodexUnavailableUntilElapsedMs;
-        if (until <= 0L) return false;
-        if (SystemClock.elapsedRealtime() < until) return true;
-        habbodexUnavailableUntilElapsedMs = 0L;
-        return false;
+        return !habbodexAvailable;
     }
 
-    private void clearHabbodexUnavailableState() {
-        habbodexUnavailableUntilElapsedMs = 0L;
+    private enum HabbodexRequest { CHECK, LOOKUP, DATA, SUGGESTIONS, PHOTO_FEED, MINI_PROFILE }
+
+    private Object requestHabbodexLookup(String url) throws Exception {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        return fetchHabbodexViaWebViewOnce(url, HabbodexRequest.LOOKUP);
     }
 
-    private void markHabbodexTemporarilyUnavailable() {
-        long until = SystemClock.elapsedRealtime() + HABBODEX_UNAVAILABLE_COOLDOWN_MS;
-        if (until > habbodexUnavailableUntilElapsedMs) {
-            habbodexUnavailableUntilElapsedMs = until;
-        }
-        habbodexWebChallengeDetected = false;
+    private Object tryHabbodexLookup(String url) {
+        try { return requestHabbodexLookup(url); }
+        catch (InterruptedException cancelled) { Thread.currentThread().interrupt(); }
+        catch (Exception unavailable) { AppDiagnostics.failure("history_lookup", unavailable); }
+        return null;
+    }
 
-        HabbodexUnavailableException unavailable = new HabbodexUnavailableException();
-        synchronized (habbodexWebSessionLock) {
-            SettableFuture<Boolean> session = habbodexWebSessionFuture;
-            if (session != null && !session.isDone()) session.complete(false);
+    private void checkHabbodexAvailability() {
+        checkHabbodexAvailability(false);
+    }
+
+    private void checkHabbodexAvailability(boolean manual) {
+        if (activityDestroyed || !appInForeground) return;
+        if (!debugHabbodexEnabled) {
+            setHabbodexAvailability(false);
+            finishOpeningStep(OpeningLoad.Step.AVAILABILITY);
+            return;
         }
-        for (Map.Entry<String, SettableFuture<String>> entry : habbodexWebRequests.entrySet()) {
-            SettableFuture<String> pending = entry.getValue();
-            if (pending != null && habbodexWebRequests.remove(entry.getKey(), pending)
-                    && !pending.isDone()) {
-                pending.completeExceptionally(unavailable);
+        if (habbodexAvailabilityProbe != null) return;
+        long now = SystemClock.elapsedRealtime();
+        if (now < habbodexRateLimitedUntilMs) {
+            if (!habbodexAvailabilityKnown) setHabbodexAvailability(false);
+            finishOpeningStep(OpeningLoad.Step.AVAILABILITY);
+            scheduleHabbodexRetry();
+            if (manual) Toast.makeText(this, t(R.string.reconnect_wait), Toast.LENGTH_SHORT).show();
+            return;
+        }
+        if (!manual && now < nextHabbodexProbeAtMs) {
+            if (habbodexProbeFailures > 0) scheduleHabbodexRetry();
+            return;
+        }
+        uiHandler.removeCallbacks(habbodexRetry);
+        // Retest a previously working transport with a fresh WebView page before switching sources.
+        if (habbodexAvailable && habbodexProbeFailures > 0 && habbodexWebRequests.isEmpty()) {
+            invalidateHabbodexWebSession();
+        }
+        String hotel = currentHotelKey;
+        int generation = habbodexAccessGeneration;
+        int run = ++habbodexProbeRun;
+        long revision = getHabbodexAvailabilityRevision();
+        habbodexAvailabilityProbe = habbodexProbeExecutor.submit(() -> {
+            boolean available = false;
+            try {
+                if (ensureHabbodexWebSession(HABBODEX_WEB_BOOT_TIMEOUT_MS)) {
+                    available = probeHabbodexEndpoints(hotel);
+                }
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+            } catch (Exception unavailable) {
+                AppDiagnostics.failure("availability_session", unavailable);
+            } finally {
+                boolean result = available;
+                uiHandler.post(() -> finishHabbodexCheck(run, generation, revision, result));
+            }
+        });
+        updateReconnectButton();
+    }
+
+    private void cancelHabbodexProbe() {
+        habbodexProbeRun++;
+        if (habbodexAvailabilityProbe != null) habbodexAvailabilityProbe.cancel(true);
+        habbodexAvailabilityProbe = null;
+    }
+
+    private boolean probeHabbodexEndpoints(String hotel) throws InterruptedException {
+        try {
+            Object suggestions = fetchHabbodexViaWebViewOnce(habbodexSuggestUrl("Habbo", hotel), HabbodexRequest.CHECK);
+            if (HabbodexProfilePage.isSuggestionResponse(suggestions)) return true;
+        } catch (InterruptedException cancelled) {
+            throw cancelled;
+        } catch (Exception unavailable) {
+            AppDiagnostics.failure("availability_suggestions", unavailable);
+        }
+        if (SystemClock.elapsedRealtime() < habbodexRateLimitedUntilMs) return false;
+        try {
+            Object photos = fetchHabbodexViaWebViewOnce(
+                    HabbodexProfilePage.hotelPhotosUrl(habbodexHotelCode(hotel), 1, 1), HabbodexRequest.CHECK);
+            HabbodexProfilePage page = HabbodexProfilePage.decode(photos, 1, 1);
+            return page.items.isEmpty() ? page.total <= 0
+                    : page.items.stream().anyMatch(photo -> !hotelPhotoKey(photo).isEmpty());
+        } catch (InterruptedException cancelled) {
+            throw cancelled;
+        } catch (Exception unavailable) {
+            AppDiagnostics.failure("availability_photos", unavailable);
+            return false;
+        }
+    }
+
+    private synchronized void finishHabbodexCheck(int run, int generation, long revision, boolean available) {
+        if (run != habbodexProbeRun || generation != habbodexAccessGeneration
+                || !appInForeground || activityDestroyed) return;
+        habbodexAvailabilityProbe = null;
+        long now = SystemClock.elapsedRealtime();
+        if (revision == habbodexAvailabilityRevision) {
+            if (available) {
+                applyHabbodexCheck(revision, true);
+            } else {
+                habbodexProbeFailures++;
+                if (!habbodexAvailable || habbodexProbeFailures >= 2) {
+                    applyHabbodexCheck(revision, false);
+                    // A retry can reopen the session after an interrupted or expired page.
+                    invalidateHabbodexWebSession();
+                }
             }
         }
+        nextHabbodexProbeAtMs = now + (habbodexProbeFailures == 0 ? 5_000L
+                : Math.min(60_000L, 6_000L << Math.min(habbodexProbeFailures - 1, 4)));
+        if (habbodexProbeFailures > 0) scheduleHabbodexRetry();
+        updateReconnectButton();
+        finishOpeningStep(OpeningLoad.Step.AVAILABILITY);
+    }
 
-        Runnable hideVerification = () -> {
-            try {
-                if (habbodexVerificationDialog != null
-                        && habbodexVerificationDialog.isShowing()) {
-                    habbodexVerificationDialog.dismiss();
-                }
-            } catch(Exception ignored) {}
-            attachHabbodexWebViewHidden();
-        };
-        if (Looper.myLooper() == Looper.getMainLooper()) hideVerification.run();
-        else uiHandler.post(hideVerification);
+    private void scheduleHabbodexRetry() {
+        uiHandler.removeCallbacks(habbodexRetry);
+        if (!appInForeground || activityDestroyed || !debugHabbodexEnabled) return;
+        long when = Math.max(nextHabbodexProbeAtMs, habbodexRateLimitedUntilMs);
+        uiHandler.postDelayed(habbodexRetry, Math.max(0L, when - SystemClock.elapsedRealtime()));
+    }
+
+    private void changeDebugHabbodexEnabled(boolean enabled) {
+        if (!BuildConfig.DEBUG || enabled == debugHabbodexEnabled) return;
+        synchronized (this) {
+            debugHabbodexEnabled = enabled;
+            habbodexAccessGeneration++;
+            habbodexProbeFailures = 0;
+        }
+        getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_DEBUG_HABBODEX_ENABLED, enabled).apply();
+        uiHandler.removeCallbacks(habbodexRetry);
+        nextHabbodexProbeAtMs = 0L;
+        cancelHabbodexProbe();
+        if (!enabled) {
+            invalidateHabbodexWebSession();
+            destroyHabbodexWebTransport();
+            setHabbodexAvailability(false);
+            clearHotelPhotoFeed();
+            updateHotelPhotoFeed();
+            finishOpeningStep(OpeningLoad.Step.AVAILABILITY);
+        } else {
+            checkHabbodexAvailability(true);
+        }
+        updateReconnectButton();
+    }
+
+    private synchronized long getHabbodexAvailabilityRevision() {
+        return habbodexAvailabilityRevision;
+    }
+
+    private synchronized void applyHabbodexCheck(long revision, boolean available) {
+        if (revision == habbodexAvailabilityRevision) setHabbodexAvailability(available);
+    }
+
+    private synchronized void setHabbodexAvailability(boolean available) {
+        if (activityDestroyed || (available && !debugHabbodexEnabled)) return;
+        habbodexAvailabilityRevision++;
+        if (available) habbodexProbeFailures = 0;
+        boolean changed = habbodexAvailable != available;
+        if (habbodexAvailabilityKnown && !changed) return;
+        habbodexAvailable = available;
+        habbodexAvailabilityKnown = true;
+        uiHandler.post(() -> {
+            if (activityDestroyed || habbodexAvailable != available) return;
+            updateReconnectButton();
+            if (!changed) return;
+            if (!available) {
+                if (activeProfileSource != null) activeProfileSource.historyRequested = false;
+                if (profileCollections != null) profileCollections.resetRemoteResults();
+                if (activePhotoViewer != null && (activePhotoViewer.deletedPhotos != null
+                        || activePhotoViewer.roomGallery != null)) activePhotoViewer.dialog.dismiss();
+                for (RoomPhotoGallerySession gallery : new ArrayList<>(roomPhotoGalleries)) gallery.dialog.dismiss();
+            }
+            updateHotelPhotoFeed();
+            if (available && homePhotoFeed != null) homePhotoFeed.recoverPreferredSource();
+            refreshOpenProfileAvailability();
+        });
+    }
+
+    private void refreshOpenProfileAvailability() {
+        ProfileResult source = activeProfileSource;
+        if (source == null || searchInProgress || startScreenVisible
+                || !isCurrentProfileResult(source, source.searchToken)) return;
+        if (habbodexAvailable && !profileSectionsInProgress && !source.historyRequested) {
+            startProgressiveProfileLoading(source, source.searchToken, 0L);
+        }
+        publishProgressiveProfile(source, source.searchToken, 0L);
+    }
+
+    private void invalidateHabbodexWebSession() {
+        synchronized (habbodexWebSessionLock) {
+            SettableFuture<Boolean> session = habbodexWebSessionFuture;
+            habbodexWebSessionFuture = SettableFuture.completedFuture(false);
+            if (session != null) session.complete(false);
+        }
+    }
+
+    private synchronized void recordHabbodexRateLimit(String retryAfter) {
+        long delay = JsonHttpClient.retryAfterMillis(retryAfter, System.currentTimeMillis());
+        habbodexRateLimitedUntilMs = Math.max(habbodexRateLimitedUntilMs, SystemClock.elapsedRealtime() + delay);
+        uiHandler.post(this::scheduleHabbodexRetry);
     }
 
     private boolean looksLikeHabbodexMaintenance(String title, String text, String url) {
@@ -12008,7 +13527,7 @@ public class MainActivity extends Activity {
     }
 
     private void ensureHabbodexWebViewCreatedOnUiThread() {
-        if (habbodexWebView != null || isFinishing()) return;
+        if (habbodexWebView != null || isFinishing() || activityDestroyed || !debugHabbodexEnabled) return;
 
         WebView web = new WebView(this);
         habbodexWebView = web;
@@ -12054,32 +13573,51 @@ public class MainActivity extends Activity {
                 }
             }
 
-            @Override public void onPageFinished(WebView view, String url) {
-                inspectHabbodexWebPage(view, url);
+            @Override public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                habbodexWebNavigationFailed = false;
             }
 
-            @Override public void onReceivedError(
-                    WebView view,
-                    WebResourceRequest request,
-                    WebResourceError error
-            ) {
-                if (request != null && request.isForMainFrame()) {
-                    synchronized (habbodexWebSessionLock) {
-                        SettableFuture<Boolean> future = habbodexWebSessionFuture;
-                        if (future != null && !future.isDone()) future.complete(false);
+            @Override public void onPageCommitVisible(WebView view, String url) {
+                if (!habbodexWebNavigationFailed) inspectHabbodexWebPage(view, url);
+            }
+
+            @Override public void onPageFinished(WebView view, String url) {
+                if (!habbodexWebNavigationFailed) inspectHabbodexWebPage(view, url);
+            }
+
+            @Override public void onReceivedError(WebView view, WebResourceRequest request, WebResourceError error) {
+                if (view == habbodexWebView && request != null && request.isForMainFrame()) failHabbodexNavigation();
+            }
+
+            @Override public void onReceivedHttpError(WebView view, WebResourceRequest request,
+                                                       WebResourceResponse response) {
+                if (view != habbodexWebView || request == null || !request.isForMainFrame()) return;
+                if (response != null && response.getStatusCode() == 429) {
+                    String retryAfter = null;
+                    Map<String, String> headers = response.getResponseHeaders();
+                    if (headers != null) for (Map.Entry<String, String> header : headers.entrySet()) {
+                        if ("retry-after".equalsIgnoreCase(header.getKey())) retryAfter = header.getValue();
                     }
+                    recordHabbodexRateLimit(retryAfter);
+                    failHabbodexNavigation();
                 }
+            }
+
+            @Override public boolean onRenderProcessGone(WebView view, RenderProcessGoneDetail detail) {
+                if (view != habbodexWebView) return true;
+                invalidateHabbodexWebSession();
+                destroyHabbodexWebTransport();
+                scheduleHabbodexRetry();
+                return true;
             }
         });
 
         attachHabbodexWebViewHidden();
-        resetHabbodexWebSessionFuture();
-        web.loadUrl("https://habbodex.com/");
+        loadHabbodexWebSession(web);
     }
 
     private void attachHabbodexWebViewHidden() {
         if (habbodexWebView == null || screen == null) return;
-        if (habbodexVerificationDialog != null && habbodexVerificationDialog.isShowing()) return;
         try {
             detachViewFromParent(habbodexWebView);
             if (habbodexWebHiddenHost == null) {
@@ -12102,276 +13640,65 @@ public class MainActivity extends Activity {
         } catch(Exception ignored) {}
     }
 
-    private SettableFuture<Boolean> resetHabbodexWebSessionFuture() {
+    private SettableFuture<Boolean> loadHabbodexWebSession(WebView web) {
+        SettableFuture<Boolean> session = new SettableFuture<>();
         synchronized (habbodexWebSessionLock) {
-            habbodexWebSessionFuture = new SettableFuture<>();
-            habbodexWebChallengeDetected = false;
-            return habbodexWebSessionFuture;
-        }
-    }
-
-    private void inspectHabbodexWebPage(WebView view, String url) {
-        if (view == null) return;
-        String script = "(function(){try{return JSON.stringify({href:String(location.href||''),"
-                + "title:String(document.title||''),text:String(document.body?document.body.innerText:'').slice(0,1600)});"
-                + "}catch(e){return JSON.stringify({href:'',title:'',text:''});}})();";
-        try {
-            view.evaluateJavascript(script, raw -> {
-                String decoded = decodeJavascriptResult(raw);
-                String href = url == null ? "" : url;
-                String title = "";
-                String text = "";
-                try {
-                    JSONObject state = new JSONObject(decoded);
-                    href = state.optString("href", href);
-                    title = state.optString("title", "");
-                    text = state.optString("text", "");
-                } catch(Exception ignored) {}
-
-                if (looksLikeHabbodexMaintenance(title, text, href)) {
-                    markHabbodexTemporarilyUnavailable();
-                    return;
-                }
-                if (isHabbodexTemporarilyUnavailable()) return;
-
-                boolean challenge = looksLikeHabbodexChallenge(title, text, href);
-                if (challenge) {
-                    habbodexWebChallengeDetected = true;
-                    habbodexWebLastChallengeUrl = href;
-                    showHabbodexVerificationDialog(href);
-                    return;
-                }
-
-                Uri uri = null;
-                try { uri = Uri.parse(href); } catch(Exception ignored) {}
-                if (uri != null && isAllowedHabbodexWebHost(uri.getHost())
-                        && !"challenges.cloudflare.com".equalsIgnoreCase(uri.getHost())) {
-                    // Depois de uma verificação feita diretamente em /api/..., volta
-                    // para uma página HTML do mesmo domínio antes de executar fetch().
-                    String trimmedText = text == null ? "" : text.trim();
-                    if (href.contains("/api/")
-                            && (trimmedText.startsWith("{") || trimmedText.startsWith("["))
-                            && habbodexVerificationDialog != null
-                            && habbodexVerificationDialog.isShowing()) {
-                        try { view.loadUrl("https://habbodex.com/"); } catch(Exception ignored) {}
-                        return;
-                    }
-
-                    habbodexWebChallengeDetected = false;
-                    try { android.webkit.CookieManager.getInstance().flush(); } catch(Exception ignored) {}
-                    synchronized (habbodexWebSessionLock) {
-                        SettableFuture<Boolean> future = habbodexWebSessionFuture;
-                        boolean alreadyReady = false;
-                        try {
-                            alreadyReady = future != null && future.isDone()
-                                    && Boolean.TRUE.equals(future.getNow(false));
-                        } catch(Exception ignored) {}
-                        if (!alreadyReady) {
-                            if (future == null || future.isDone()) {
-                                future = new SettableFuture<>();
-                                habbodexWebSessionFuture = future;
-                            }
-                            future.complete(true);
-                        }
-                    }
-                    if (habbodexVerificationDialog != null && habbodexVerificationDialog.isShowing()) {
-                        try { habbodexVerificationDialog.dismiss(); } catch(Exception ignored) {}
-                    }
-                }
-            });
-        } catch(Exception ignored) {}
-    }
-
-    private boolean ensureHabbodexWebSession() throws Exception {
-        if (Looper.myLooper() == Looper.getMainLooper()) {
-            throw new IllegalStateException("Web transport cannot block the UI thread");
-        }
-        if (isHabbodexTemporarilyUnavailable()) {
-            throw new HabbodexUnavailableException();
-        }
-
-        SettableFuture<Boolean> created = new SettableFuture<>();
-        uiHandler.post(() -> {
-            try {
-                ensureHabbodexWebViewCreatedOnUiThread();
-                created.complete(habbodexWebView != null);
-            } catch(Exception error) {
-                created.completeExceptionally(error);
-            }
-        });
-        if (!Boolean.TRUE.equals(created.get(5, TimeUnit.SECONDS))) return false;
-
-        SettableFuture<Boolean> session;
-        boolean reload = false;
-        synchronized (habbodexWebSessionLock) {
-            session = habbodexWebSessionFuture;
-            if (session == null) {
-                session = new SettableFuture<>();
-                habbodexWebSessionFuture = session;
-                reload = true;
-            } else if (session.isDone()) {
-                boolean ready = false;
-                try { ready = Boolean.TRUE.equals(session.getNow(false)); } catch(Exception ignored) {}
-                if (!ready) {
-                    session = new SettableFuture<>();
-                    habbodexWebSessionFuture = session;
-                    reload = true;
-                }
-            }
-        }
-        if (reload) {
-            uiHandler.post(() -> {
-                try { if (habbodexWebView != null) habbodexWebView.loadUrl("https://habbodex.com/"); }
-                catch(Exception ignored) {}
-            });
-        }
-        try {
-            return Boolean.TRUE.equals(session.get(HABBODEX_WEB_BOOT_TIMEOUT_MS, TimeUnit.MILLISECONDS));
-        } catch(TimeoutException timeout) {
-            // Um carregamento lento ou uma página fora do ar não é, por si só,
-            // uma verificação humana. Só exibe a janela após detectar sinais reais.
-            if (!habbodexWebChallengeDetected) {
-                markHabbodexTemporarilyUnavailable();
-                return false;
-            }
-            uiHandler.post(() -> showHabbodexVerificationDialog(
-                    habbodexWebLastChallengeUrl == null || habbodexWebLastChallengeUrl.trim().isEmpty()
-                            ? "https://habbodex.com/"
-                            : habbodexWebLastChallengeUrl
-            ));
-            try {
-                return Boolean.TRUE.equals(session.get(
-                        HABBODEX_WEB_INTERACTIVE_TIMEOUT_MS,
-                        TimeUnit.MILLISECONDS
-                ));
-            } catch(TimeoutException ignored) {
-                markHabbodexTemporarilyUnavailable();
-                return false;
-            }
-        }
-    }
-
-    private SettableFuture<Boolean> beginHabbodexInteractiveVerification(String url) {
-        if (isHabbodexTemporarilyUnavailable()) {
-            return SettableFuture.completedFuture(false);
-        }
-        final SettableFuture<Boolean> session;
-        synchronized (habbodexWebSessionLock) {
-            SettableFuture<Boolean> current = habbodexWebSessionFuture;
-            if (habbodexWebChallengeDetected && current != null && !current.isDone()) {
-                return current;
-            }
-            session = new SettableFuture<>();
             habbodexWebSessionFuture = session;
-            habbodexWebChallengeDetected = true;
         }
-        final String target = url == null || url.trim().isEmpty()
-                ? "https://habbodex.com/"
-                : url;
-        habbodexWebLastChallengeUrl = target;
-        uiHandler.post(() -> {
-            ensureHabbodexWebViewCreatedOnUiThread();
-            showHabbodexVerificationDialog(target);
-            try { habbodexWebView.loadUrl(target); } catch(Exception ignored) {}
-        });
+        web.loadUrl("https://habbodex.com/");
+        uiHandler.postDelayed(() -> session.complete(false), HABBODEX_WEB_BOOT_TIMEOUT_MS);
         return session;
     }
 
-    private void showHabbodexVerificationDialog(String targetUrl) {
-        if (isFinishing() || habbodexWebView == null) return;
-        if (Looper.myLooper() != Looper.getMainLooper()) {
-            uiHandler.post(() -> showHabbodexVerificationDialog(targetUrl));
-            return;
-        }
-        if (habbodexVerificationDialog != null && habbodexVerificationDialog.isShowing()) return;
+    private void failHabbodexNavigation() {
+        habbodexWebNavigationFailed = true;
+        SettableFuture<Boolean> session = habbodexWebSessionFuture;
+        if (session != null) session.complete(false);
+    }
 
-        try {
-            final Dialog dialog = new Dialog(this);
-            dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
-            habbodexVerificationDialog = dialog;
-            LinearLayout shell = new LinearLayout(this);
-            shell.setOrientation(LinearLayout.VERTICAL);
-            shell.setPadding(dp(12), dp(10), dp(12), dp(12));
-            shell.setBackground(round(
-                    lightTheme ? Color.WHITE : Color.rgb(18, 15, 25),
-                    dp(20),
-                    lightTheme ? Color.rgb(220, 215, 225) : Color.rgb(60, 52, 72),
-                    1
-            ));
-
-            LinearLayout top = new LinearLayout(this);
-            top.setOrientation(LinearLayout.HORIZONTAL);
-            top.setGravity(Gravity.CENTER_VERTICAL);
-            TextView title = text(t(R.string.security_verification_title), 16,
-                    lightTheme ? Color.rgb(35, 30, 40) : Color.WHITE, true);
-            top.addView(title, new LinearLayout.LayoutParams(0, dp(44), 1f));
-            TextView close = text("×", 28,
-                    lightTheme ? Color.rgb(55, 50, 60) : Color.WHITE, false);
-            close.setGravity(Gravity.CENTER);
-            top.addView(close, new LinearLayout.LayoutParams(dp(44), dp(44)));
-            shell.addView(top, new LinearLayout.LayoutParams(-1, dp(44)));
-
-            TextView hint = text(
-                    t(R.string.security_verification_body),
-                    12,
-                    lightTheme ? Color.rgb(90, 82, 98) : Color.argb(210,255,255,255),
-                    false
-            );
-            hint.setPadding(dp(2), 0, dp(2), dp(8));
-            shell.addView(hint, new LinearLayout.LayoutParams(-1, -2));
-
-            FrameLayout browserHost = new FrameLayout(this);
-            browserHost.setBackgroundColor(lightTheme ? Color.WHITE : Color.rgb(10,10,12));
-            shell.addView(browserHost, new LinearLayout.LayoutParams(-1, 0, 1f));
-
-            detachViewFromParent(habbodexWebView);
-            browserHost.addView(habbodexWebView, new FrameLayout.LayoutParams(-1, -1));
-            habbodexWebView.setFocusable(true);
-            habbodexWebView.setFocusableInTouchMode(true);
-
-            close.setOnClickListener(v -> {
-                dialog.dismiss();
-                markHabbodexTemporarilyUnavailable();
-            });
-            dialog.setContentView(shell);
-            dialog.setCanceledOnTouchOutside(false);
-            dialog.setOnCancelListener(d -> markHabbodexTemporarilyUnavailable());
-            dialog.setOnDismissListener(d -> {
-                if (habbodexVerificationDialog == dialog) habbodexVerificationDialog = null;
-                try {
-                    if (habbodexWebView != null) {
-                        habbodexWebView.setFocusable(false);
-                        habbodexWebView.setFocusableInTouchMode(false);
-                    }
-                } catch(Exception ignored) {}
-                attachHabbodexWebViewHidden();
-            });
-            dialog.setOnShowListener(d -> {
-                Window w = dialog.getWindow();
-                if (w != null) {
-                    w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-                    w.setLayout(-1, -1);
-                }
-            });
-            showTrackedDialog(dialog);
-            Window w = dialog.getWindow();
-            if (w != null) {
-                w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-                w.setLayout(-1, -1);
-            }
-            String target = targetUrl == null || targetUrl.trim().isEmpty()
-                    ? "https://habbodex.com/"
-                    : targetUrl;
+    private void inspectHabbodexWebPage(WebView view, String url) {
+        SettableFuture<Boolean> session = habbodexWebSessionFuture;
+        if (session == null || session.isDone()) return;
+        String script = "(function(){return JSON.stringify({address:location.href,title:document.title||''});})();";
+        view.evaluateJavascript(script, raw -> {
+            if (habbodexWebNavigationFailed || session != habbodexWebSessionFuture) return;
             try {
-                String current = habbodexWebView.getUrl();
-                if (current == null || current.trim().isEmpty()
-                        || looksLikeHabbodexChallenge("", "", current)) {
-                    habbodexWebView.loadUrl(target);
+                JSONObject page = new JSONObject(decodeJavascriptResult(raw));
+                Uri address = Uri.parse(page.optString("address"));
+                if (!"https".equals(address.getScheme()) || !isAllowedHabbodexWebHost(address.getHost())) return;
+                // API responses determine availability. The page is only used to establish the origin.
+                if (looksLikeHabbodexChallenge(page.optString("title"), "", url)
+                        || "challenges.cloudflare.com".equalsIgnoreCase(address.getHost())) return;
+                session.complete("habbodex.com".equalsIgnoreCase(address.getHost())
+                        || "www.habbodex.com".equalsIgnoreCase(address.getHost()));
+            } catch (JSONException ignored) {}
+        });
+    }
+
+    private boolean ensureHabbodexWebSession(long timeout) throws Exception {
+        if (!debugHabbodexEnabled) return false;
+        if (Boolean.TRUE.equals(habbodexWebSessionFuture.getNow(false))) return true;
+        long deadline = SystemClock.elapsedRealtime() + timeout;
+        SettableFuture<SettableFuture<Boolean>> created = new SettableFuture<>();
+        uiHandler.post(() -> {
+            try {
+                ensureHabbodexWebViewCreatedOnUiThread();
+                if (habbodexWebView == null) {
+                    created.complete(SettableFuture.completedFuture(false));
+                    return;
                 }
-            } catch(Exception ignored) {}
-        } catch(Exception ignored) {
-            attachHabbodexWebViewHidden();
-        }
+                SettableFuture<Boolean> session = habbodexWebSessionFuture;
+                if (session.isDone() && !Boolean.TRUE.equals(session.getNow(false))) {
+                    session = loadHabbodexWebSession(habbodexWebView);
+                }
+                created.complete(session);
+            } catch (Exception error) {
+                created.completeExceptionally(error);
+            }
+        });
+        SettableFuture<Boolean> session = created.get(timeout, TimeUnit.MILLISECONDS);
+        long remaining = Math.max(0L, deadline - SystemClock.elapsedRealtime());
+        return Boolean.TRUE.equals(session.get(remaining, TimeUnit.MILLISECONDS));
     }
 
     private class HabbodexJavascriptBridge {
@@ -12385,14 +13712,31 @@ public class MainActivity extends Activity {
         }
     }
 
-    private String executeHabbodexWebRequest(String url, boolean binary) throws Exception {
-        if (isHabbodexTemporarilyUnavailable()) {
+    private String executeHabbodexWebRequest(String url, boolean binary, HabbodexRequest request) throws Exception {
+        if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
+        int generation = habbodexAccessGeneration;
+        boolean needsAvailability = request == HabbodexRequest.DATA;
+        if (!debugHabbodexEnabled || (needsAvailability && !habbodexAvailable)
+                || SystemClock.elapsedRealtime() < habbodexRateLimitedUntilMs) {
             throw new HabbodexUnavailableException();
         }
-        if (!ensureHabbodexWebSession()) {
-            markHabbodexTemporarilyUnavailable();
+        long timeout;
+        switch (request) {
+            case CHECK: timeout = HABBODEX_PROBE_TIMEOUT_MS; break;
+            case PHOTO_FEED: timeout = HABBODEX_FEED_TIMEOUT_MS; break;
+            case MINI_PROFILE: timeout = HABBODEX_MINI_PROFILE_TIMEOUT_MS; break;
+            case SUGGESTIONS: timeout = SUGGESTION_REQUEST_TIMEOUT_MS; break;
+            default: timeout = HABBODEX_WEB_REQUEST_TIMEOUT_MS;
+        }
+        // Sugestões têm um prazo próprio após a abertura da sessão web.
+        boolean shortRequest = request == HabbodexRequest.PHOTO_FEED || request == HabbodexRequest.MINI_PROFILE;
+        long deadline = SystemClock.elapsedRealtime() + timeout;
+        long sessionTimeout = shortRequest ? Math.min(timeout, HABBODEX_WEB_BOOT_TIMEOUT_MS)
+                : HABBODEX_WEB_BOOT_TIMEOUT_MS;
+        if (!ensureHabbodexWebSession(sessionTimeout)) {
             throw new HabbodexUnavailableException();
         }
+        if (shortRequest && SystemClock.elapsedRealtime() >= deadline) throw new TimeoutException("Request timed out");
 
         String requestId = "tx" + habbodexWebRequestSeq.incrementAndGet()
                 + "_" + UUID.randomUUID().toString();
@@ -12412,7 +13756,7 @@ public class MainActivity extends Activity {
                 + "['data','profile','user','habbo','result'].forEach(function(k){try{scrub(o[k],d+1);}catch(e){}});};"
                 + "fetch(u,{method:'GET',credentials:'include',cache:'no-store',signal:controller?controller.signal:undefined,headers:{'Accept':'application/json,text/plain,*/*'}})"
                 + ".then(function(r){return r.text().then(function(t){var body=t;try{var j=JSON.parse(t);if(!isBadgeList)scrub(j,0);body=JSON.stringify(j);}catch(e){}"
-                + "send({ok:r.ok,status:r.status,url:r.url||u,contentType:r.headers.get('content-type')||'',cfMitigated:r.headers.get('cf-mitigated')||'',body:body});});})"
+                + "send({ok:r.ok,status:r.status,url:r.url||u,contentType:r.headers.get('content-type')||'',cfMitigated:r.headers.get('cf-mitigated')||'',retryAfter:r.headers.get('retry-after')||'',body:body});});})"
                 + ".catch(function(e){send({ok:false,status:0,url:u,error:String(e),body:''});});})();";
 
         final String requestScript = binary
@@ -12432,7 +13776,8 @@ public class MainActivity extends Activity {
 
         uiHandler.post(() -> {
             try {
-                if (habbodexWebView == null) {
+                if (!habbodexWebRequests.containsKey(requestId)) return;
+                if (habbodexWebView == null || !debugHabbodexEnabled || generation != habbodexAccessGeneration) {
                     SettableFuture<String> pending = habbodexWebRequests.remove(requestId);
                     if (pending != null) pending.completeExceptionally(new IOException("WebView unavailable"));
                     return;
@@ -12446,7 +13791,8 @@ public class MainActivity extends Activity {
 
         String envelopeText;
         try {
-            envelopeText = future.get(HABBODEX_WEB_REQUEST_TIMEOUT_MS, TimeUnit.MILLISECONDS);
+            long remaining = shortRequest ? Math.max(0L, deadline - SystemClock.elapsedRealtime()) : timeout;
+            envelopeText = future.get(remaining, TimeUnit.MILLISECONDS);
         } finally {
             habbodexWebRequests.remove(requestId);
             uiHandler.post(() -> {
@@ -12456,113 +13802,82 @@ public class MainActivity extends Activity {
                 habbodexWebView.evaluateJavascript(cancel, null);
             });
         }
+        if (!debugHabbodexEnabled || generation != habbodexAccessGeneration) {
+            throw new InterruptedException("Additional data preference changed");
+        }
         return envelopeText;
     }
 
     private byte[] fetchHabbodexImage(String url) throws Exception {
         if (!HabbodexImage.allowed(url)) throw new IOException("Invalid catalogue image URL");
-        for (int attempt = 0; attempt < 2; attempt++) {
-            JSONObject response = new JSONObject(executeHabbodexWebRequest(url, true));
-            int status = response.optInt("status", 0);
-            boolean challenge = "challenge".equalsIgnoreCase(response.optString("cfMitigated"))
-                    || looksLikeHabbodexChallenge("", response.optString("body"), response.optString("url", url));
-            if (challenge && attempt == 0) {
-                SettableFuture<Boolean> session = beginHabbodexInteractiveVerification("https://habbodex.com/");
-                if (Boolean.TRUE.equals(session.get(HABBODEX_WEB_INTERACTIVE_TIMEOUT_MS, TimeUnit.MILLISECONDS))) continue;
-            }
-            String data = response.optString("image");
-            int comma = data.indexOf(',');
-            if (!response.optBoolean("ok") || status < 200 || status >= 300
-                    || !data.startsWith("data:") || comma < 0
-                    || !data.substring(0, comma).endsWith(";base64") || data.length() > 5_600_000) {
-                throw new IOException("Catalogue image unavailable: " + status);
-            }
-            byte[] bytes = android.util.Base64.decode(data.substring(comma + 1), android.util.Base64.DEFAULT);
-            if (bytes.length == 0 || bytes.length > 4_194_304) throw new IOException("Invalid catalogue image size");
-            return bytes;
+        JSONObject response = new JSONObject(executeHabbodexWebRequest(url, true, HabbodexRequest.DATA));
+        int status = response.optInt("status");
+        String data = response.optString("image");
+        int comma = data.indexOf(',');
+        if (!response.optBoolean("ok") || status < 200 || status >= 300
+                || !data.startsWith("data:") || comma < 0
+                || !data.substring(0, comma).endsWith(";base64") || data.length() > 5_600_000) {
+            throw new IOException("Catalogue image unavailable: " + status);
         }
-        throw new IOException("Catalogue image unavailable");
+        byte[] bytes = android.util.Base64.decode(data.substring(comma + 1), android.util.Base64.DEFAULT);
+        if (bytes.length == 0 || bytes.length > 4_194_304) throw new IOException("Invalid catalogue image size");
+        return bytes;
     }
 
-    private Object fetchHabbodexViaWebViewOnce(String url) throws Exception {
-        String envelopeText = executeHabbodexWebRequest(url, false);
+    private Object fetchHabbodexViaWebViewOnce(String url, HabbodexRequest request) throws Exception {
+        String envelopeText = executeHabbodexWebRequest(url, false, request);
         JSONObject envelope = new JSONObject(envelopeText == null || envelopeText.trim().isEmpty()
                 ? "{}" : envelopeText);
         int status = envelope.optInt("status", 0);
         boolean ok = envelope.optBoolean("ok", false);
         String body = envelope.optString("body", "");
-        String error = envelope.optString("error", "");
         String contentType = envelope.optString("contentType", "");
         String cfMitigated = envelope.optString("cfMitigated", "");
-        String responseUrl = envelope.optString("url", url);
         String trimmedBody = body == null ? "" : body.trim();
 
-        if (looksLikeHabbodexMaintenance("", body, responseUrl)) {
-            markHabbodexTemporarilyUnavailable();
+        if (status == 429) {
+            recordHabbodexRateLimit(envelope.optString("retryAfter"));
+            throw new JsonHttpClient.HttpFailure(status);
+        }
+        boolean collection = HabbodexProfilePage.isResourceUrl(url);
+        boolean successful = ok && status >= 200 && status < 300;
+        boolean jsonBody = trimmedBody.startsWith("{") || trimmedBody.startsWith("[");
+        if ("challenge".equalsIgnoreCase(cfMitigated.trim())
+                || (!jsonBody && (looksLikeHabbodexMaintenance("", body, "")
+                || looksLikeHabbodexChallenge("", body, "")))) {
+            if (request != HabbodexRequest.CHECK) uiHandler.post(this::scheduleHabbodexRetry);
             throw new HabbodexUnavailableException();
         }
-        if ("challenge".equalsIgnoreCase(cfMitigated.trim())
-                || looksLikeHabbodexChallenge("", body, responseUrl)) {
-            throw new HabbodexWebChallengeException(responseUrl, status);
+        if (successful && jsonBody) {
+            Object parsed = parseCachedJsonBody(body);
+            boolean validData = parsed instanceof JSONArray || (parsed instanceof JSONObject
+                    && !HabbodexProfilePage.hasProviderError((JSONObject) parsed));
+            if ((request == HabbodexRequest.DATA && validData)
+                    || (request == HabbodexRequest.SUGGESTIONS && HabbodexProfilePage.isSuggestionResponse(parsed))) {
+                setHabbodexAvailability(true);
+            }
+            return parsed;
+        }
+        if (successful && HabbodexProfilePage.emptySuccess(url, status, trimmedBody)) {
+            return HabbodexProfilePage.emptyBody();
         }
 
         if (RoomPhotosPage.emptyHttpResult(url, status)) {
-            clearHabbodexUnavailableState();
             return RoomPhotosPage.emptyResult();
         }
         if (RoomPhotosPage.isResourceUrl(url) && ok && status >= 200 && status < 300
                 && (trimmedBody.isEmpty() || "null".equalsIgnoreCase(trimmedBody))) {
-            clearHabbodexUnavailableState();
             return RoomPhotosPage.emptyResult();
         }
 
         boolean htmlResponse = trimmedBody.startsWith("<")
                 || contentType.toLowerCase(Locale.ROOT).contains("text/html");
-        if (htmlResponse) {
-            // HTML sem marcadores de desafio é manutenção/erro do provedor,
-            // nunca uma confirmação que o usuário precise concluir.
-            markHabbodexTemporarilyUnavailable();
-            throw new HabbodexUnavailableException();
+        if (successful && !htmlResponse && !trimmedBody.isEmpty()) return parseCachedJsonBody(body);
+        if (request != HabbodexRequest.CHECK && (status == 0 || status == 403 || status >= 500)) {
+            uiHandler.post(this::scheduleHabbodexRetry);
         }
-
-        if (ok && status >= 200 && status < 300 && !trimmedBody.isEmpty()) {
-            try {
-                Object parsed = parseCachedJsonBody(body);
-                clearHabbodexUnavailableState();
-                return parsed;
-            } catch(Exception invalidJson) {
-                markHabbodexTemporarilyUnavailable();
-                throw new HabbodexUnavailableException();
-            }
-        }
-
-        if (status == 0 || status == 403 || status == 429 || status >= 500) {
-            markHabbodexTemporarilyUnavailable();
-            throw new HabbodexUnavailableException();
-        }
-        throw new IOException(error.isEmpty() ? "Additional service HTTP " + status : error);
-    }
-
-    private Object getJsonViaHabbodexWebView(String url) throws Exception {
-        try {
-            return fetchHabbodexViaWebViewOnce(url);
-        } catch(HabbodexWebChallengeException challenge) {
-            SettableFuture<Boolean> session = beginHabbodexInteractiveVerification(challenge.url);
-            boolean verified;
-            try {
-                verified = Boolean.TRUE.equals(session.get(
-                        HABBODEX_WEB_INTERACTIVE_TIMEOUT_MS,
-                        TimeUnit.MILLISECONDS
-                ));
-            } catch(TimeoutException timeout) {
-                verified = false;
-            }
-            if (!verified) {
-                markHabbodexTemporarilyUnavailable();
-                throw new HabbodexUnavailableException();
-            }
-            return fetchHabbodexViaWebViewOnce(url);
-        }
+        if (htmlResponse && status == 403) throw new HabbodexUnavailableException();
+        throw new JsonHttpClient.HttpFailure(successful && !collection ? 502 : status);
     }
 
     private static class HabbodexUnavailableException extends IOException {
@@ -12571,23 +13886,7 @@ public class MainActivity extends Activity {
         }
     }
 
-    private static class HabbodexWebChallengeException extends IOException {
-        final String url;
-        final int status;
-
-        HabbodexWebChallengeException(String url, int status) {
-            super("Security verification required (HTTP " + status + ")");
-            this.url = url == null ? "https://habbodex.com/" : url;
-            this.status = status;
-        }
-    }
-
     private void destroyHabbodexWebTransport() {
-        try {
-            if (habbodexVerificationDialog != null) habbodexVerificationDialog.dismiss();
-        } catch(Exception ignored) {}
-        habbodexVerificationDialog = null;
-
         IOException destroyed = new IOException("Activity destroyed");
         for (SettableFuture<String> future : habbodexWebRequests.values()) {
             if (future != null && !future.isDone()) future.completeExceptionally(destroyed);
@@ -12598,9 +13897,6 @@ public class MainActivity extends Activity {
             if (habbodexWebView != null) {
                 detachViewFromParent(habbodexWebView);
                 habbodexWebView.removeJavascriptInterface("ToxicNative");
-                habbodexWebView.stopLoading();
-                habbodexWebView.loadUrl("about:blank");
-                habbodexWebView.clearHistory();
                 habbodexWebView.destroy();
             }
         } catch(Exception ignored) {}
@@ -12612,7 +13908,7 @@ public class MainActivity extends Activity {
     private Object getJsonAny(String url) throws Exception {
         try {
             if (Thread.currentThread().isInterrupted()) throw new InterruptedException();
-            if (isDirectHabbodexUrl(url)) return getJsonViaHabbodexWebView(url);
+            if (isDirectHabbodexUrl(url)) return fetchHabbodexViaWebViewOnce(url, HabbodexRequest.DATA);
             boolean ownServer = url != null && url.startsWith(PROFILE_API);
             boolean largeProfile = url != null && url.contains("/api/public/users/") && url.endsWith("/profile");
             return parseCachedJsonBody(JsonHttpClient.get(url, ownServer ? 6000 : 5000,
@@ -12695,6 +13991,46 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> Glide.with(MainActivity.this).load(clean).into(view)); 
     }
 
+    private void loadImageNearViewport(ImageView image, View viewport, Runnable load) {
+        if (viewport == null) {
+            load.run();
+            return;
+        }
+        class VisibleImage implements View.OnAttachStateChangeListener, ViewTreeObserver.OnPreDrawListener {
+            private final int[] targetPosition = new int[2];
+            private final int[] viewportPosition = new int[2];
+            private ViewTreeObserver observer;
+
+            @Override public void onViewAttachedToWindow(View target) {
+                observer = target.getViewTreeObserver();
+                observer.addOnPreDrawListener(this);
+            }
+
+            @Override public void onViewDetachedFromWindow(View target) {
+                if (observer != null && observer.isAlive()) observer.removeOnPreDrawListener(this);
+                observer = null;
+            }
+
+            @Override public boolean onPreDraw() {
+                if (!image.isShown() || viewport.getHeight() == 0 || image.getHeight() == 0) return true;
+                image.getLocationInWindow(targetPosition);
+                viewport.getLocationInWindow(viewportPosition);
+                int margin = dp(144);
+                int x = targetPosition[0] - viewportPosition[0];
+                int y = targetPosition[1] - viewportPosition[1];
+                if (x + image.getWidth() < -margin || x > viewport.getWidth() + margin
+                        || y + image.getHeight() < -margin || y > viewport.getHeight() + margin) return true;
+                onViewDetachedFromWindow(image);
+                image.removeOnAttachStateChangeListener(this);
+                if (!activityDestroyed) load.run();
+                return true;
+            }
+        }
+        VisibleImage pending = new VisibleImage();
+        image.addOnAttachStateChangeListener(pending);
+        if (image.isAttachedToWindow()) pending.onViewAttachedToWindow(image);
+    }
+
     private void loadHeadImage(ImageView view, String url) {
         if (view == null) return;
         view.setImageResource(R.drawable.pre_load_head);
@@ -12702,6 +14038,8 @@ public class MainActivity extends Activity {
         String clean = normalizeUrl(url);
         runOnUiThread(() -> Glide.with(MainActivity.this)
             .load(clean)
+            .priority(Priority.HIGH)
+            .dontAnimate()
             .placeholder(R.drawable.pre_load_head)
             .error(R.drawable.pre_load_head)
             .into(view));
@@ -12709,7 +14047,6 @@ public class MainActivity extends Activity {
 
     private void loadHeadImageForKnownProfile(ImageView view, String figure, String uniqueId, String fallbackNick, String hotelKey) {
         if (view == null) return;
-        view.setImageResource(R.drawable.pre_load_head);
         String fig = figure == null ? "" : figure.trim();
         if (!fig.isEmpty()) {
             loadHeadImage(view, avatarHead(fig));
@@ -12718,28 +14055,45 @@ public class MainActivity extends Activity {
         String id = uniqueId == null ? "" : uniqueId.trim();
         String hotel = normalizeHotelKey(hotelKey);
         if (hotel.isEmpty()) hotel = currentHotelKey;
-        if (!id.isEmpty()) {
-            final String finalHotel = hotel;
-            executor.execute(() -> {
-                try {
-                    JSONObject officialUser = validProfileObject(tryJson(
-                            "https://" + hotelDomain(finalHotel) + "/api/public/users/" + enc(id)
-                    ));
-                    String fetchedFigure = firstText(officialUser, "figureString", "figure", "figure_string");
-                    if (!fetchedFigure.isEmpty()) {
-                        final String resolvedFigure = fetchedFigure;
-                        runOnUiThread(() -> loadHeadImage(view, avatarHead(resolvedFigure)));
-                    } else if (fallbackNick != null && !fallbackNick.trim().isEmpty()) {
-                        runOnUiThread(() -> loadHeadImage(view, avatarHeadByNameForHotel(fallbackNick.trim(), finalHotel)));
-                    }
-                } catch(Exception ignored) {}
-            });
+        String nick = fallbackNick == null ? "" : fallbackNick.trim();
+        if (nick.isEmpty()) {
+            view.setImageResource(R.drawable.pre_load_head);
+            loadHeadById(view, id, hotel);
             return;
         }
-        // Só usa nick como último fallback, quando o dado não possui ID.
-        if (fallbackNick != null && !fallbackNick.trim().isEmpty()) {
-            loadHeadImage(view, avatarHeadByNameForHotel(fallbackNick.trim(), hotel));
-        }
+
+        String finalHotel = hotel;
+        runOnUiThread(() -> {
+            com.bumptech.glide.RequestBuilder<Drawable> request = Glide.with(this)
+                    .load(avatarHeadByNameForHotel(nick, finalHotel)).priority(Priority.HIGH).dontAnimate()
+                    .placeholder(R.drawable.pre_load_head).error(R.drawable.pre_load_head);
+            if (!id.isEmpty()) request.listener(new RequestListener<Drawable>() {
+                @Override public boolean onLoadFailed(GlideException error, Object model, Target<Drawable> target, boolean first) {
+                    view.post(() -> {
+                        if (view.isAttachedToWindow()) loadHeadById(view, id, finalHotel);
+                    });
+                    return false;
+                }
+
+                @Override public boolean onResourceReady(Drawable resource, Object model, Target<Drawable> target,
+                                                         DataSource source, boolean first) {
+                    return false;
+                }
+            });
+            request.into(view);
+        });
+    }
+
+    private void loadHeadById(ImageView view, String id, String hotel) {
+        if (id.isEmpty() || activityDestroyed) return;
+        executor.execute(() -> {
+            JSONObject officialUser = validProfileObject(tryJson(
+                    "https://" + hotelDomain(hotel) + "/api/public/users/" + enc(id)));
+            String figure = firstText(officialUser, "figureString", "figure", "figure_string");
+            if (!figure.isEmpty()) runOnUiThread(() -> {
+                if (view.isAttachedToWindow() && !activityDestroyed) loadHeadImage(view, avatarHead(figure));
+            });
+        });
     }
 
     private void loadAvatarImage(ImageView view, String url) {
@@ -12749,6 +14103,8 @@ public class MainActivity extends Activity {
         String clean = normalizeUrl(url);
         runOnUiThread(() -> Glide.with(MainActivity.this)
             .load(clean)
+            .priority(Priority.HIGH)
+            .dontAnimate()
             .placeholder(R.drawable.pre_load)
             .error(R.drawable.pre_load)
             .into(view));
@@ -12762,6 +14118,7 @@ public class MainActivity extends Activity {
             if (current != null) {
                 Glide.with(MainActivity.this)
                         .load(clean)
+                        .priority(view == currentAvatarImage ? Priority.HIGH : Priority.NORMAL)
                         .diskCacheStrategy(DiskCacheStrategy.AUTOMATIC)
                         .placeholder(current)
                         .error(current)
@@ -12770,6 +14127,7 @@ public class MainActivity extends Activity {
             } else {
                 Glide.with(MainActivity.this)
                         .load(clean)
+                        .priority(view == currentAvatarImage ? Priority.HIGH : Priority.NORMAL)
                         .diskCacheStrategy(DiskCacheStrategy.AUTOMATIC)
                         .error(new ColorDrawable(Color.TRANSPARENT))
                         .dontAnimate()
@@ -12791,9 +14149,7 @@ public class MainActivity extends Activity {
                 complement,
                 "status", "accountStatus"
         ).toLowerCase(Locale.ROOT);
-        return status.contains("banned")
-                || status.contains("banido")
-                || status.contains("banida");
+        return status.matches("(?:permanently[ _-]+|temporarily[ _-]+)?(?:banned|banido|banida)");
     }
     private boolean hasProfileIdentity(JSONObject obj) {
         return obj != null && !firstText(
@@ -12819,6 +14175,7 @@ public class MainActivity extends Activity {
 
         ArrayList<JSONObject> candidates = new ArrayList<>();
         JSONObject data = root.optJSONObject("data");
+        JSONObject result = root.optJSONObject("result");
         JSONObject nestedPayload = root.optJSONObject("payload");
         addProfileCandidate(candidates, data == null ? null : data.optJSONObject("profile"));
         addProfileCandidate(candidates, root.optJSONObject("profile"));
@@ -12827,6 +14184,8 @@ public class MainActivity extends Activity {
         addProfileCandidate(candidates, root.optJSONObject("habbo"));
         addProfileCandidate(candidates, data == null ? null : data.optJSONObject("user"));
         addProfileCandidate(candidates, data == null ? null : data.optJSONObject("habbo"));
+        addProfileCandidate(candidates, result == null ? null : result.optJSONObject("profile"));
+        addProfileCandidate(candidates, result);
         addProfileCandidate(candidates, nestedPayload == null ? null : nestedPayload.optJSONObject("profile"));
         addProfileCandidate(candidates, nestedPayload);
         addProfileCandidate(candidates, root);
@@ -13260,8 +14619,12 @@ public class MainActivity extends Activity {
     private String avatarHeadByName(String name) { return avatarHeadByNameForHotel(name, currentHotelKey); }
     private String avatarHeadByNameForHotel(String name, String hotelKey) { return "https://" + hotelDomain(hotelKey) + "/habbo-imaging/avatarimage?user=" + enc(name) + "&size=m&direction=2&head_direction=2&headonly=1"; }
 
+    private int screenBackgroundColor() {
+        return lightTheme ? Color.rgb(246, 247, 251) : Color.rgb(17, 19, 25);
+    }
+
     private Drawable makeBg() {
-        return new ColorDrawable(lightTheme ? Color.rgb(246, 247, 251) : Color.rgb(17, 19, 25));
+        return new ColorDrawable(screenBackgroundColor());
     }
     private LinearLayout card(int radius) {
         LinearLayout view = neutralCard(radius);
@@ -13309,9 +14672,18 @@ public class MainActivity extends Activity {
     }
     private TextView habboText(String s, int sp, boolean bold) {
         TextView view = text(s, sp, primaryTextColor(), bold);
-        view.setTypeface(habboTypeface());
+        applyHabboFont(view);
         view.setLetterSpacing(0f);
         return view;
+    }
+
+    private void applyHabboFont(TextView view) {
+        view.setTypeface(habboTypeface());
+        view.setIncludeFontPadding(true);
+        if (Build.VERSION.SDK_INT >= 28) view.setFallbackLineSpacing(true);
+        // Hinting can round the tallest icons past the font bounds at small sizes.
+        view.setPaddingRelative(view.getPaddingStart(), view.getPaddingTop() + dp(2),
+                view.getPaddingEnd(), view.getPaddingBottom() + dp(2));
     }
     private TextView toxicLogoText(String s, int sp) {
         TextView view = text(s, sp, primaryTextColor(), true);
@@ -13617,7 +14989,7 @@ public class MainActivity extends Activity {
         int scrollY = mainScroll == null ? 0 : mainScroll.getScrollY();
         buildUi();
         if (keep != null) renderProfile(keep);
-        else if (searchInProgress) showLoadingSkeleton(t(R.string.searching_profile));
+        else if (searchInProgress) showLoadingSkeleton();
         if (mainScroll != null) mainScroll.post(() -> mainScroll.scrollTo(0, scrollY));
         updateProfileSearchAvailability();
         refreshSponsors();
@@ -13640,6 +15012,8 @@ public class MainActivity extends Activity {
         visualItemRenderLimits.clear();
         jsonResponseCache.clear();
         suggestionResultCache.clear();
+        clothingOutfitCache.evictAll();
+        clothingPartCache.evictAll();
         try {
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
                 .remove(PREF_VISUAL_EDITOR_FIGURE)
@@ -13730,7 +15104,7 @@ public class MainActivity extends Activity {
         if (host == null) return;
         CircularPullProgressView ring = new CircularPullProgressView(this);
         ring.setTag(Boolean.valueOf(mainScreenIndicator));
-        ring.setVisibility(View.GONE);
+        ring.setVisibility(View.INVISIBLE);
         ring.setClickable(false);
         ring.setFocusable(false);
         if (Build.VERSION.SDK_INT >= 21) ring.setElevation(dp(28));
@@ -13761,21 +15135,6 @@ public class MainActivity extends Activity {
         }
     }
 
-    private boolean isPrimaryProfileProgressVisible() {
-        if (mainScroll == null || mainScroll.getScrollY() <= dp(2)) {
-            primaryProgressWasVisible = true;
-            return true;
-        }
-        View anchor = profilePrimaryProgressAnchor;
-        if (anchor == null || anchor.getParent() == null || anchor.isLayoutRequested() || anchor.getHeight() == 0) {
-            return primaryProgressWasVisible;
-        }
-        Rect visible = new Rect();
-        primaryProgressWasVisible = anchor.isShown() && anchor.getGlobalVisibleRect(visible)
-                && visible.height() > 0 && visible.width() > 0;
-        return primaryProgressWasVisible;
-    }
-
     private void updateFloatingProfileProgressIndicators() {
         if (Looper.myLooper() != Looper.getMainLooper()) {
             uiHandler.post(this::updateFloatingProfileProgressIndicators);
@@ -13785,14 +15144,14 @@ public class MainActivity extends Activity {
         pruneFloatingProfileProgressViews(false);
         boolean loading = searchInProgress || profileSectionsInProgress || profileProgressFinishing;
         float pct = Math.max(0f, Math.min(1f, displayedProfileProgressPct / 100f));
-        boolean primaryVisible = isPrimaryProfileProgressVisible();
         for (CircularPullProgressView ring : new ArrayList<>(floatingProfileProgressViews)) {
             if (ring == null || ring.getParent() == null) continue;
+            ring.setVisibility(loading ? View.VISIBLE : View.INVISIBLE);
+            if (!loading) continue;
+            if (!TextUtils.equals(ring.getContentDescription(), inlineProgressMessage)) {
+                ring.setContentDescription(inlineProgressMessage);
+            }
             ring.setProgressPct(pct);
-            boolean mainIndicator = Boolean.TRUE.equals(ring.getTag());
-            boolean show = loading && (!mainIndicator || !primaryVisible);
-            ring.setVisibility(show ? View.VISIBLE : View.GONE);
-            if (show) ring.bringToFront();
         }
     }
 
@@ -13876,13 +15235,13 @@ public class MainActivity extends Activity {
                 : "heart".equals(icon) ? t(R.string.favorites) : t(R.string.settings);
         item.setContentDescription(label);
         item.setSelected(selected);
-        item.setBackground(ripple(selected
-                ? round(adjustAlpha(purple, lightTheme ? .09f : .18f), dp(18), Color.TRANSPARENT, 0)
+        item.setBackground(ripple(selected ? accentButtonBackground(dp(18))
                 : new ColorDrawable(Color.TRANSPARENT)));
         ImageView image = new ImageView(this);
-        image.setImageDrawable(new BottomNavIconDrawable(icon, selected));
+        image.setImageDrawable(new BottomNavIconDrawable(icon, bottomNavIconColor(selected), selected));
         image.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
-        item.addView(image, new FrameLayout.LayoutParams(dp(30), dp(30), Gravity.CENTER));
+        int iconSize = dp(BottomNavIconDrawable.SIZE_DP);
+        item.addView(image, new FrameLayout.LayoutParams(iconSize, iconSize, Gravity.CENTER));
         if ("heart".equals(icon)) {
             TextView badge = text("", 9, Color.WHITE, true);
             badge.setTextColor(accentOnColor());
@@ -13900,8 +15259,14 @@ public class MainActivity extends Activity {
     }
 
     private void scrollMainToTop(boolean focusSearch) {
-        if (mainScroll != null) mainScroll.smoothScrollTo(0, 0);
+        scrollMainTo(0);
         if (focusSearch) showProfileSearchDialog();
+    }
+
+    private void scrollMainTo(int y) {
+        if (mainScroll == null) return;
+        if (animationsEnabled()) mainScroll.smoothScrollTo(0, y);
+        else mainScroll.scrollTo(0, y);
     }
 
     private void bindSearchNavigationGestures(View target) {
@@ -13960,14 +15325,34 @@ public class MainActivity extends Activity {
         final boolean[] hidden = {false};
         final int[] directionDistance = {0};
         navigation.setTranslationY(0f);
+        if (scrollSource == mainScroll) {
+            mainBottomNavigation = navigation;
+            revealMainNavigationForTutorial = () -> {
+                hidden[0] = false;
+                directionDistance[0] = 0;
+                navigation.animate().cancel();
+                navigation.setTranslationY(0f);
+            };
+            hideMainNavigationForPaging = () -> {
+                hidden[0] = true;
+                directionDistance[0] = 0;
+                navigation.animate().cancel();
+                navigation.setTranslationY(hiddenNavigationOffset(navigation));
+            };
+        }
         scrollSource.setOnScrollChangeListener((v, scrollX, scrollY, oldScrollX, oldScrollY) -> {
+            if (profilePagePositionScheduled(scrollSource)) return;
+            if (scrollSource == mainScroll) {
+                scheduleProfileTutorialCheck();
+                if (scrollY > dp(24)) dismissReconnectNotice();
+                else if (scrollY <= dp(4)) maybeShowReconnectNotice();
+            }
             int delta = scrollY - oldScrollY;
             if (scrollY <= dp(4)) {
                 directionDistance[0] = 0;
                 if (hidden[0]) {
                     hidden[0] = false;
-                    navigation.animate().cancel();
-                    navigation.animate().translationY(0f).setDuration(170L).start();
+                    moveViewVertically(navigation, 0f, 170L);
                 }
                 return;
             }
@@ -13976,24 +15361,28 @@ public class MainActivity extends Activity {
                 if (!hidden[0] && directionDistance[0] >= dp(12)) {
                     hidden[0] = true;
                     directionDistance[0] = 0;
-                    navigation.animate().cancel();
-                    navigation.animate()
-                            .translationY(Math.max(navigation.getHeight(), dp(64)) + dp(18))
-                            .setDuration(180L)
-                            .start();
+                    moveViewVertically(navigation, hiddenNavigationOffset(navigation), 180L);
                 }
             } else if (delta < 0) {
                 directionDistance[0] = Math.min(0, directionDistance[0]) + delta;
                 if (hidden[0] && -directionDistance[0] >= dp(8)) {
                     hidden[0] = false;
                     directionDistance[0] = 0;
-                    navigation.animate().cancel();
-                    navigation.animate().translationY(0f).setDuration(170L).start();
+                    moveViewVertically(navigation, 0f, 170L);
                 }
             }
         });
     }
 
+    private int hiddenNavigationOffset(View navigation) {
+        return Math.max(navigation.getHeight(), dp(64)) + dp(18);
+    }
+
+    private void moveViewVertically(View view, float y, long durationMs) {
+        view.animate().cancel();
+        if (animationsEnabled()) view.animate().translationY(y).setDuration(durationMs).start();
+        else view.setTranslationY(y);
+    }
 
 
 
@@ -14005,7 +15394,7 @@ public class MainActivity extends Activity {
         box.setMinimumHeight(dp(84));
         box.setBackground(round(mixColor(dialogFillColor(), purple, lightTheme ? .08f : .15f), dp(18), adjustAlpha(purple, .3f), 1));
 
-        ProgressBar spinner = new ProgressBar(this);
+        ProgressBar spinner = loadingSpinner(android.R.attr.progressBarStyle);
         spinner.setIndeterminate(true);
         if (Build.VERSION.SDK_INT >= 21) {
             spinner.setIndeterminateTintList(ColorStateList.valueOf(accentTextColor()));
@@ -14034,7 +15423,7 @@ public class MainActivity extends Activity {
         center.setPadding(dp(16), dp(18), dp(16), dp(18));
         center.setBackgroundColor(Color.TRANSPARENT);
 
-        ProgressBar spinner = new ProgressBar(this, null, android.R.attr.progressBarStyleSmall);
+        ProgressBar spinner = loadingSpinner(android.R.attr.progressBarStyleSmall);
         spinner.setIndeterminate(true);
         if (Build.VERSION.SDK_INT >= 21) {
             spinner.setIndeterminateTintList(ColorStateList.valueOf(purple));
@@ -14129,7 +15518,7 @@ public class MainActivity extends Activity {
     }
 
     private void showVisualEditorDialog() {
-        final Dialog dialog = new Dialog(this);
+        final Dialog dialog = new Dialog(this, R.style.AppTheme);
         PullDispatchFrameLayout full = new PullDispatchFrameLayout(this);
         full.setBackground(makeBg());
 
@@ -14146,10 +15535,8 @@ public class MainActivity extends Activity {
         wrap.setBackgroundColor(Color.TRANSPARENT);
         visualScroll.addView(wrap, new ScrollView.LayoutParams(-1, -2));
 
-        bindBottomNavigationAutoHide(
-                visualScroll,
-                addBottomNavigation(full, 1, dialog)
-        );
+        View visualBottomBar = addBottomNavigation(full, 1, dialog);
+        bindBottomNavigationAutoHide(visualScroll, visualBottomBar);
         dialog.setContentView(full);
         applySafeAreaInsets(dialog.getWindow(), full);
 
@@ -14209,20 +15596,32 @@ public class MainActivity extends Activity {
         final boolean[] visualDialogClosed = {false};
         final Runnable[] finishVisualInitialLoadIfPossible = new Runnable[1];
         final Runnable[] visualInitialLoadWatchdog = new Runnable[1];
-        dialog.setOnDismissListener(d -> {
-            visualDialogClosed[0] = true;
-            cancelTutorialPulseAnimation();
-            if (visualTutorialOverlayView != null) detachViewFromParent(visualTutorialOverlayView);
-            visualItemTutorialScheduled = false;
-            visualItemTutorialRunning = false;
-            visualItemTutorialTarget = null;
-            visualTutorialOverlayView = null;
-        });
-
         FrameLayout topBar = new FrameLayout(this);
         topBar.setBackground(makeBg());
         FrameLayout.LayoutParams topBarLp = new FrameLayout.LayoutParams(-1,dp(76),Gravity.TOP);
         full.addView(topBar,topBarLp);
+        Runnable checkVisualTutorial = () -> maybeShowVisualItemTutorial(full, topBar, visualBottomBar);
+        Runnable scheduleVisualTutorial = () -> {
+            if (visualDialogClosed[0] || tutorialSeen(PREF_VISUAL_ITEM_TUTORIAL_VERSION, CURRENT_VISUAL_ITEM_TUTORIAL_VERSION)) return;
+            uiHandler.removeCallbacks(checkVisualTutorial);
+            uiHandler.postDelayed(checkVisualTutorial, 500L);
+        };
+        ViewTreeObserver.OnScrollChangedListener visualScrollListener = scheduleVisualTutorial::run;
+        full.getViewTreeObserver().addOnScrollChangedListener(visualScrollListener);
+        dialog.setOnDismissListener(d -> {
+            visualDialogClosed[0] = true;
+            uiHandler.removeCallbacks(checkVisualTutorial);
+            full.getViewTreeObserver().removeOnScrollChangedListener(visualScrollListener);
+            if (tutorialOverlayView != null && tutorialOverlayView.getParent() == full) dismissTutorialOverlay(tutorialOverlayView);
+            visualItemTutorialTarget = null;
+            appDialogs.remove(dialog);
+        });
+        dialog.setOnKeyListener((ignored, keyCode, event) -> {
+            if (keyCode != KeyEvent.KEYCODE_BACK || tutorialOverlayView == null
+                    || tutorialOverlayView.getParent() != full) return false;
+            if (event.getAction() == KeyEvent.ACTION_UP) tutorialOverlayView.performClick();
+            return true;
+        });
         TextView title = text(t(R.string.nav_visuals),28,primaryTextColor(),true);
         FrameLayout.LayoutParams titleLp = new FrameLayout.LayoutParams(-2,-2,Gravity.LEFT|Gravity.CENTER_VERTICAL);
         titleLp.leftMargin=dp(20);
@@ -14350,7 +15749,7 @@ public class MainActivity extends Activity {
             renderVisualCategories(catTabs, currentType, currentGender, currentFigure, currentData, refreshAll[0]);
             renderVisualItems(itemsArea, colorPanel, currentFigure, currentGender, currentType, currentData, updatePreview);
             updatePreview.run();
-            uiHandler.postDelayed(() -> maybeShowVisualItemTutorial(full, visualScroll), 260L);
+            scheduleVisualTutorial.run();
         };
 
         finishVisualInitialLoadIfPossible[0] = () -> {
@@ -14448,17 +15847,7 @@ public class MainActivity extends Activity {
             refreshAll[0].run();
         }
 
-        showTrackedDialog(dialog);
-        Window w = dialog.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            WindowManager.LayoutParams params = new WindowManager.LayoutParams();
-            params.copyFrom(w.getAttributes());
-            params.width = WindowManager.LayoutParams.MATCH_PARENT;
-            params.height = WindowManager.LayoutParams.MATCH_PARENT;
-            w.setWindowAnimations(0);
-            w.setAttributes(params);
-        }
+        showFullScreenDialog(dialog, full);
     }
 
 
@@ -15277,7 +16666,7 @@ public class MainActivity extends Activity {
     private void renderVisualItems(LinearLayout area, LinearLayout colors, String[] currentFigure, String[] gender, String[] currentType, JSONObject data, Runnable updatePreview) {
         if (area == null) return;
         if (colors != null) colors.removeAllViews();
-        if (!visualItemTutorialRunning) visualItemTutorialTarget = null;
+        visualItemTutorialTarget = null;
 
         String uiType = currentType[0];
         String itemType = getVisualItemTypeForUiCategory(uiType);
@@ -15522,7 +16911,11 @@ public class MainActivity extends Activity {
         info.setOrientation(LinearLayout.VERTICAL);
         wrap.addView(info, lp(-1, -2, 0, 0, 0, 12));
 
-        info.addView(visualPurpleLoader(""), lp(-1, dp(84), 0, 4, 0, 4));
+        String hotel = currentHotelKey;
+        String part = normalizeClothingFigureCode(itemId, type);
+        JSONObject cached = readClothingCache(clothingPartCache, hotel + ":" + part);
+        if (cached != null) bindWardrobeDetails(info, rarityThumbnail, cached);
+        else info.addView(visualPurpleLoader(""), lp(-1, dp(84), 0, 4, 0, 4));
 
         TextView close = dialogButton(t(R.string.close));
         wrap.addView(close, lp(-1, dp(46), 0, 4, 0, 0));
@@ -15539,43 +16932,40 @@ public class MainActivity extends Activity {
             w.setAttributes(params);
         }
 
-        executor.execute(() -> {
-            JSONObject found = null;
+        Future<?> request = executor.submit(() -> {
+            JSONObject found = cached;
             try {
-                JSONObject payload = unwrap(getJson(habbodexFigureUrl(previewFigure)));
-                ArrayList<JSONObject> clothes = normalizeClothingEntries(payload);
-                for (JSONObject o : clothes) {
-                    String slot = firstText(o, "_slot", "type", "partType", "category");
-                    if (type.equals(slot)) { found = o; break; }
+                if (found == null) {
+                    for (JSONObject item : clothingEntriesForFigure(previewFigure, hotel)) {
+                        String slot = firstText(item, "_slot", "type", "partType", "category");
+                        if (type.equals(slot)) { found = item; break; }
+                    }
                 }
-            } catch(Exception ignored) {}
-            if(found==null) {
-                try { found=new JSONObject().put("code",type+"-"+itemId).put("_slot",type).put("_figureCode",type+"-"+itemId); }
-                catch(Exception ignored){}
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+                return;
             }
-            if(found!=null) { ArrayList<JSONObject> selected=new ArrayList<>(); selected.add(found); enrichClothingEntries(selected,previewFigure); }
-
-            final JSONObject itemInfo = found;
-            runOnUiThread(() -> {
-                if(activityDestroyed || !dialog.isShowing())return;
+            JSONObject item = found == null ? fallbackClothingItem(type, part) : found;
+            if (cached == null) runOnUiThread(() -> {
+                if (!activityDestroyed && dialog.isShowing()) bindWardrobeDetails(info, rarityThumbnail, item);
+            });
+            JSONObject extra = withExtraClothingDetails(item);
+            if (extra != item) runOnUiThread(() -> {
+                if (activityDestroyed || !dialog.isShowing()) return;
                 info.removeAllViews();
-
-                if (itemInfo == null) {
-                    rarityThumbnail.setVisibility(View.INVISIBLE);
-                    info.addView(visualItemInfoRow(t(R.string.item_name), ""));
-                    return;
-                }
-
-                appendClothingInformation(info,itemInfo);
-
-                rarityThumbnail.setImageDrawable(null);
-                if (setClothingRarityIcon(rarityThumbnail, itemInfo)) {
-                    rarityThumbnail.setContentDescription(t(R.string.rarity));
-                } else {
-                    rarityThumbnail.setVisibility(View.INVISIBLE);
-                }
+                appendClothingInformation(info, extra);
             });
         });
+        dialog.setOnDismissListener(v -> {
+            request.cancel(true);
+            appDialogs.remove(dialog);
+        });
+    }
+
+    private void bindWardrobeDetails(LinearLayout info, ImageView thumbnail, JSONObject item) {
+        info.removeAllViews();
+        appendClothingInformation(info, item);
+        if (setClothingRarityIcon(thumbnail, item)) thumbnail.setContentDescription(t(R.string.rarity));
     }
 
     private LinearLayout visualItemInfoRow(String label, CharSequence value) {
@@ -16217,7 +17607,7 @@ public class MainActivity extends Activity {
     }
 
     private void showSettingsDialog() {
-        showSettingsDialog(new Dialog(this));
+        showSettingsDialog(new Dialog(this, R.style.AppTheme));
     }
     private void showSettingsDialog(Dialog dialog) {
         FrameLayout full = new FrameLayout(this);
@@ -16236,35 +17626,6 @@ public class MainActivity extends Activity {
         header.addView(title, new LinearLayout.LayoutParams(0, -2, 1));
         header.addView(uiIconButton("close", t(R.string.close), dialog::dismiss), new LinearLayout.LayoutParams(dp(48), dp(48)));
         wrap.addView(header, lp(-1, -2, 0, 0, 0, 24));
-
-        LinearLayout preview = neutralCard(dp(24));
-        preview.setPadding(dp(20), dp(20), dp(20), dp(20));
-        LinearLayout previewHeader = new LinearLayout(this);
-        previewHeader.setGravity(Gravity.CENTER_VERTICAL);
-        TextView previewTitle = text("Toxic", 21, primaryTextColor(), true);
-        previewHeader.addView(previewTitle, new LinearLayout.LayoutParams(0, -2, 1));
-        ImageView previewIcon = new ImageView(this);
-        previewIcon.setImageDrawable(new ToxicIcons("search", accentTextColor()));
-        previewHeader.addView(previewIcon, new LinearLayout.LayoutParams(dp(22), dp(22)));
-        preview.addView(previewHeader);
-        View separator = new View(this);
-        separator.setBackgroundColor(dialogStrokeColor());
-        preview.addView(separator, lp(-1, dp(1), 0, 16, 0, 16));
-        LinearLayout previewRow = new LinearLayout(this);
-        previewRow.setGravity(Gravity.CENTER_VERTICAL);
-        previewRow.addView(brandMark(54), new LinearLayout.LayoutParams(dp(54), dp(54)));
-        LinearLayout previewTexts = new LinearLayout(this);
-        previewTexts.setOrientation(LinearLayout.VERTICAL);
-        previewTexts.addView(text(t(R.string.appearance), 16, primaryTextColor(), true));
-        previewTexts.addView(text(t(R.string.appearance_preview), 12, themeMutedColor(), false), lp(-2, -2, 0, 5, 0, 0));
-        LinearLayout.LayoutParams previewTextsLp = new LinearLayout.LayoutParams(0, -2, 1);
-        previewTextsLp.leftMargin = dp(14);
-        previewRow.addView(previewTexts, previewTextsLp);
-        View dot = new View(this);
-        dot.setBackground(round(purple, dp(999), Color.TRANSPARENT, 0));
-        previewRow.addView(dot, new LinearLayout.LayoutParams(dp(14), dp(14)));
-        preview.addView(previewRow);
-        wrap.addView(preview, lp(-1, -2, 0, 0, 0, 24));
 
         addSettingsHeading(wrap, t(R.string.appearance));
         LinearLayout appearance = settingsSurface(wrap);
@@ -16330,6 +17691,17 @@ public class MainActivity extends Activity {
         appearance.addView(compact, lp(-1, -2, 0, 0, 0, 0));
         compact.setOnCheckedChangeListener((button, value) -> applyAppearanceChange(dialog, scroll, () ->
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean("appearance_compact", value).apply()));
+        Switch animations = settingsSwitch(t(R.string.app_animations), motion.enabledByPreference());
+        appearance.addView(animations, lp(-1, -2, 0, 0, 0, 0));
+        animations.setOnCheckedChangeListener((button, enabled) -> {
+            motion.setEnabled(enabled);
+            getSharedPreferences(PREFS, MODE_PRIVATE).edit().putBoolean(PREF_ANIMATIONS_ENABLED, enabled).apply();
+            updateReconnectButton();
+            if (profileProgressAnimator != null) animateProfileProgress(activeSearchToken, inlineProgressPct);
+            if (activePhotoViewer != null && !enabled) activePhotoViewer.cancelSwipeHint();
+            refreshPresenceIndicators();
+            refreshLoadingIndicators();
+        });
 
         addSettingsHeading(wrap, t(R.string.search_hotel));
         LinearLayout hotels = settingsSurface(wrap);
@@ -16355,6 +17727,11 @@ public class MainActivity extends Activity {
 
         addSettingsHeading(wrap, t(R.string.settings_app));
         LinearLayout app = settingsSurface(wrap);
+        if (BuildConfig.DEBUG) {
+            Switch debugDex = settingsSwitch("HabboDex", debugHabbodexEnabled);
+            app.addView(debugDex, lp(-1, -2, 0, 0, 0, 12));
+            debugDex.setOnCheckedChangeListener((button, enabled) -> changeDebugHabbodexEnabled(enabled));
+        }
         TextView info = text(t(R.string.app_cache) + ": …", 13, themeMutedColor(), false);
         app.addView(info, lp(-1, -2, 0, 0, 0, 8));
         updateCacheStatsLabelAsync(info);
@@ -16371,12 +17748,20 @@ public class MainActivity extends Activity {
         app.addView(settingsAction("info", t(R.string.replay_tutorial), () -> {
             dialog.dismiss();
             if (mainScroll != null) mainScroll.scrollTo(0, 0);
+            mainTutorialStep = 0;
+            profileTutorialStep = 0;
+            lastProfileHintScrollY = -1;
             getSharedPreferences(PREFS, MODE_PRIVATE).edit()
+                    .remove(PREF_TUTORIAL_VERSION)
                     .remove(PREF_PROFILE_FEATURES_TUTORIAL_VERSION)
                     .remove(PREF_FRIEND_CARD_TUTORIAL_VERSION)
+                    .remove(PREF_PHOTO_TUTORIAL_VERSION)
+                    .remove(PREF_BADGE_TUTORIAL_VERSION)
                     .remove(PREF_VISUAL_ITEM_TUTORIAL_VERSION).apply();
-            uiHandler.post(() -> showTutorialOverlay(0));
+            maybeShowFirstRunTutorial();
         }), lp(-1, dp(56), 0, 0, 0, 0));
+        addSettingsHeading(wrap, t(R.string.settings_acknowledgments));
+        wrap.addView(habbodexCreditCard(), lp(-1, -2, 0, 0, 0, 0));
         TextView version = text("Toxic  " + APP_VERSION, 12, themeMutedColor(), false);
         version.setGravity(Gravity.CENTER);
         wrap.addView(version, lp(-1, -2, 0, 8, 0, 0));
@@ -16392,6 +17777,37 @@ public class MainActivity extends Activity {
         });
         bindBottomNavigationAutoHide(scroll, addBottomNavigation(full, 3, dialog));
         showFullScreenDialog(dialog, full);
+    }
+
+    private View habbodexCreditCard() {
+        LinearLayout card = new LinearLayout(this);
+        card.setGravity(Gravity.CENTER_VERTICAL);
+        card.setPadding(dp(14), dp(13), dp(14), dp(13));
+        card.setBackground(ripple(round(dialogFillColor(), dp(19), dialogStrokeColor(), 1)));
+        card.setFocusable(true);
+        card.setOnClickListener(v -> openUrl("https://habbodex.com/"));
+
+        TextView mark = text("H", 24, Color.WHITE, true);
+        mark.setGravity(Gravity.CENTER);
+        mark.setIncludeFontPadding(false);
+        mark.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        GradientDrawable logo = new GradientDrawable(GradientDrawable.Orientation.TL_BR,
+                new int[]{0xff168bce, 0xff843de3});
+        logo.setCornerRadius(dp(14));
+        mark.setBackground(logo);
+        card.addView(mark, lp(dp(46), dp(46), 0, 0, 12, 0));
+
+        LinearLayout info = new LinearLayout(this);
+        info.setOrientation(LinearLayout.VERTICAL);
+        info.addView(text("HabboDex", 16, primaryTextColor(), true));
+        info.addView(text("habbodex.com", 12, accentTextColor(), true), lp(-1, -2, 0, 4, 0, 0));
+        card.addView(info, new LinearLayout.LayoutParams(0, -2, 1));
+
+        ImageView link = new ImageView(this);
+        link.setImageDrawable(new ToxicIcons("external", themeMutedColor()));
+        link.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO);
+        card.addView(link, lp(dp(19), dp(19), 8, 0, 0, 0));
+        return card;
     }
 
     private void showCustomAccentPicker(Dialog settingsDialog, ScrollView settingsScroll) {
@@ -16475,10 +17891,9 @@ public class MainActivity extends Activity {
         cancel.setGravity(Gravity.CENTER);
         cancel.setBackground(ripple(round(subtleSurfaceColor(), dp(14), Color.TRANSPARENT, 0)));
         actions.addView(cancel, new LinearLayout.LayoutParams(0, dp(48), 1));
-        TextView apply = text(t(R.string.color_apply), 14, accentOnColor(), true);
-        apply.setTextColor(accentOnColor());
+        TextView apply = text(t(R.string.color_apply), 14, primaryTextColor(), true);
         apply.setGravity(Gravity.CENTER);
-        apply.setBackground(ripple(grad(dp(14), purple2, purple)));
+        apply.setBackground(ripple(accentButtonBackground(dp(14))));
         LinearLayout.LayoutParams applyParams = new LinearLayout.LayoutParams(0, dp(48), 1);
         applyParams.leftMargin = dp(10);
         actions.addView(apply, applyParams);
@@ -16544,13 +17959,13 @@ public class MainActivity extends Activity {
         choice.setSelected(selected);
         choice.setContentDescription(title);
         choice.setPadding(dp(4), 0, dp(4), 0);
-        choice.setBackground(ripple(round(selected ? adjustAlpha(purple,lightTheme ? .08f : .17f) : subtleSurfaceColor(), dp(14), selected ? purple : Color.TRANSPARENT, selected ? 1 : 0)));
+        choice.setBackground(ripple(appearanceChoiceBackground(dp(14), selected)));
         if (icon != null) {
             ImageView image = new ImageView(this);
-            image.setImageDrawable(new ToxicIcons(icon, selected ? (accentTextColor()) : themeMutedColor()));
+            image.setImageDrawable(new ToxicIcons(icon, selected ? primaryTextColor() : themeMutedColor()));
             choice.addView(image, new LinearLayout.LayoutParams(dp(19), dp(19)));
         }
-        TextView label = text(title, 12, selected ? (accentTextColor()) : primaryTextColor(), selected);
+        TextView label = text(title, 12, primaryTextColor(), selected);
         label.setGravity(Gravity.CENTER);
         label.setMaxLines(2);
         choice.addView(label, lp(-2,-2,icon == null ? 0 : 8,0,0,0));
@@ -16583,7 +17998,6 @@ public class MainActivity extends Activity {
         settingsScrollY = scroll.getScrollY();
         save.run();
         loadAppearancePreferences();
-        openingSplashShownThisSession = true;
         applySystemBarsForTheme();
         visualItemViewsSessionCache.clear();
         rebuildUiPreservingProfile();
@@ -16594,12 +18008,15 @@ public class MainActivity extends Activity {
 
 
     private void handleMainPullToRefreshDispatch(MotionEvent event) {
+        int action = event.getActionMasked();
+        if (action == MotionEvent.ACTION_DOWN && profileCollections != null) {
+            profileCollections.pagePosition = null;
+        }
         if (mainScroll == null || activeRenderedProfile == null || searchInProgress) {
             if (pullDragging) resetMainPullIndicator();
             return;
         }
 
-        int action = event.getActionMasked();
         int trigger = dp(220);
         int maxPull = dp(190);
 
@@ -16658,11 +18075,8 @@ public class MainActivity extends Activity {
 
     private void resetMainPullIndicator() {
         if (pullRefreshSpinner != null) pullRefreshSpinner.setProgressPct(0);
-        if (mainScroll != null) mainScroll.animate().translationY(0f).setDuration(190L).start();
-        if (pullRefreshChip != null) {
-            pullRefreshChip.animate().cancel();
-            pullRefreshChip.animate().alpha(0f).translationY(-dp(44)).setDuration(180L).withEndAction(() -> pullRefreshChip.setVisibility(View.GONE)).start();
-        }
+        if (mainScroll != null) moveViewVertically(mainScroll, 0f, 190L);
+        if (pullRefreshChip != null) dismissPullIndicator(pullRefreshChip, 44);
     }
 
     private void refreshCurrentProfileWithCooldown(boolean fromPull) {
@@ -16686,6 +18100,11 @@ public class MainActivity extends Activity {
         if (pullRefreshSpinner != null) pullRefreshSpinner.setProgressPct(1f);
         pullRefreshChip.setVisibility(View.VISIBLE);
         pullRefreshChip.animate().cancel();
+        if (!animationsEnabled()) {
+            pullRefreshChip.setAlpha(1f);
+            pullRefreshChip.setTranslationY(0f);
+            return;
+        }
         pullRefreshChip.setAlpha(0f);
         pullRefreshChip.setTranslationY(-dp(40));
         pullRefreshChip.animate().alpha(1f).translationY(0).setDuration(180).start();
@@ -16697,9 +18116,17 @@ public class MainActivity extends Activity {
 
     private void hidePullRefreshIndicator() {
         if (pullRefreshSpinner != null) pullRefreshSpinner.setProgressPct(0);
-        if (pullRefreshChip == null) return;
-        pullRefreshChip.animate().cancel();
-        pullRefreshChip.animate().alpha(0f).translationY(-dp(40)).setDuration(180).withEndAction(() -> pullRefreshChip.setVisibility(View.GONE)).start();
+        if (pullRefreshChip != null) dismissPullIndicator(pullRefreshChip, 40);
+    }
+
+    private void dismissPullIndicator(View indicator, int distanceDp) {
+        indicator.animate().cancel();
+        if (!animationsEnabled()) {
+            indicator.setVisibility(View.GONE);
+            return;
+        }
+        indicator.animate().alpha(0f).translationY(-dp(distanceDp)).setDuration(180L)
+                .withEndAction(() -> indicator.setVisibility(View.GONE)).start();
     }
 
     private String normalizeHotelKey(String hotel) {
@@ -16886,15 +18313,14 @@ public class MainActivity extends Activity {
         btn.setOrientation(LinearLayout.HORIZONTAL);
         btn.setGravity(Gravity.CENTER);
         btn.setPadding(dp(6), 0, dp(6), 0);
-        btn.setBackground(active ? grad(dp(12), purple2, purple) : round(lightTheme ? Color.rgb(250,250,250) : Color.argb(18,255,255,255), dp(12), lightTheme ? Color.rgb(218,218,218) : Color.argb(28,255,255,255), 1));
+        btn.setBackground(active ? accentButtonBackground(dp(12)) : round(lightTheme ? Color.rgb(250,250,250) : Color.argb(18,255,255,255), dp(12), lightTheme ? Color.rgb(218,218,218) : Color.argb(28,255,255,255), 1));
 
         ImageView flag = new ImageView(this);
         flag.setImageDrawable(new HotelFlagDrawable(hotelKey));
         LinearLayout.LayoutParams fp = new LinearLayout.LayoutParams(dp(24), dp(16));
         fp.rightMargin = dp(6);
         btn.addView(flag, fp);
-        TextView label = text(hotelKey.toUpperCase(Locale.ROOT),11,active ? Color.WHITE : primaryTextColor(),true);
-        if (active) label.setTextColor(accentOnColor());
+        TextView label = text(hotelKey.toUpperCase(Locale.ROOT), 11, primaryTextColor(), true);
         btn.addView(label);
         btn.setContentDescription(hotelName(hotelKey));
         btn.setSelected(active);
@@ -17006,8 +18432,10 @@ public class MainActivity extends Activity {
             saveOpenedProfilesHistory();
             if (row.getParent() instanceof LinearLayout) {
                 LinearLayout list = (LinearLayout) row.getParent();
-                android.transition.TransitionManager.beginDelayedTransition(list,
-                        new android.transition.AutoTransition().setDuration(180L));
+                if (animationsEnabled()) {
+                    android.transition.TransitionManager.beginDelayedTransition(list,
+                            new android.transition.AutoTransition().setDuration(180L));
+                }
                 list.removeView(row);
                 if (list.getChildCount() == 0) list.addView(centerNote(t(R.string.no_history)));
             }
@@ -17018,51 +18446,218 @@ public class MainActivity extends Activity {
     }
 
     private void showBadgeDialog(JSONObject badge) {
+        showBadgeDialog(badge, HabbodexProfilePage.Rarity.ANY);
+    }
+
+    private void showBadgeDialog(JSONObject badge, HabbodexProfilePage.Rarity selectedRarity) {
         if (badge == null) return;
         String code = firstText(badge, "code", "badgeCode");
         if (code.isEmpty()) return;
-        String name = firstText(badge, "name", "title");
-        if (name.isEmpty()) name = code;
-        String desc = firstText(badge, "description", "desc");
-        if (desc.isEmpty()) desc = t(R.string.no_description);
-        String created = badgeObtainedDate(badge);
-        String owners = firstText(badge, "totalOwners", "owners", "ownerCount", "count");
+        String hotel = habbodexHotelCode(currentHotelKey);
+        String profileId = activeRenderedProfile == null ? "" : activeRenderedProfile.uniqueId;
+        HabbodexProfilePage.Rarity known = BadgeDetails.rarity(badge);
+        HabbodexProfilePage.Rarity initialRarity = selectedRarity == HabbodexProfilePage.Rarity.ANY ? known : selectedRarity;
 
         final Dialog dialog = new Dialog(this);
+        dialog.requestWindowFeature(Window.FEATURE_NO_TITLE);
+        ScrollView scroll = new ScrollView(this) {
+            @Override protected void onMeasure(int widthSpec, int heightSpec) {
+                int maximum = (int) (getResources().getDisplayMetrics().heightPixels * .86f);
+                if (View.MeasureSpec.getMode(heightSpec) == View.MeasureSpec.UNSPECIFIED
+                        || View.MeasureSpec.getSize(heightSpec) > maximum) {
+                    heightSpec = View.MeasureSpec.makeMeasureSpec(maximum, View.MeasureSpec.AT_MOST);
+                }
+                super.onMeasure(widthSpec, heightSpec);
+            }
+        };
+        scroll.setVerticalScrollBarEnabled(false);
+        scroll.setBackground(round(dialogFillColor(), dp(24), dialogStrokeColor(), 1));
+        scroll.setClipToOutline(true);
         LinearLayout wrap = new LinearLayout(this);
         wrap.setOrientation(LinearLayout.VERTICAL);
-        wrap.setPadding(dp(14), dp(14), dp(14), dp(14));
-        wrap.setBackground(round(dialogFillColor(), dp(22), dialogStrokeColor(), 1));
-        dialog.setContentView(wrap);
-        applySafeAreaInsets(dialog.getWindow(), wrap);
+        wrap.setPadding(dp(16), dp(16), dp(16), dp(16));
+        scroll.addView(wrap, new ScrollView.LayoutParams(-1, -2));
+        dialog.setContentView(scroll);
 
-        ImageView img = new ImageView(this);
-        img.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        img.setPadding(dp(30), dp(24), dp(30), dp(24));
-        img.setBackground(round(lightTheme ? Color.rgb(245,245,245) : Color.argb(20,255,255,255), dp(16), lightTheme ? Color.rgb(224,224,224) : Color.argb(28,255,255,255), 1));
-        FrameLayout badgeHost = new FrameLayout(this);
-        badgeHost.addView(img, new FrameLayout.LayoutParams(-1, -1));
-        wrap.addView(badgeHost, lp(-1, dp(170), 0,0,0,12));
-        loadBadgeImage(badgeHost, img, badgeImageUrl(code));
+        FrameLayout hero = new FrameLayout(this);
+        hero.setBackground(grad(dp(18), subtleSurfaceColor(), mixColor(subtleSurfaceColor(), purple, lightTheme ? .10f : .18f)));
+        ImageView image = new ImageView(this);
+        image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        hero.addView(image, new FrameLayout.LayoutParams(dp(100), dp(100), Gravity.CENTER));
+        FrameLayout.LayoutParams closeParams = new FrameLayout.LayoutParams(dp(40), dp(40), Gravity.TOP | Gravity.END);
+        closeParams.setMargins(dp(6), dp(6), dp(6), 0);
+        hero.addView(uiIconButton("close", t(R.string.close), dialog::dismiss), closeParams);
+        ProgressBar status = loadingSpinner(android.R.attr.progressBarStyleSmall);
+        status.setIndeterminateTintList(ColorStateList.valueOf(purple));
+        status.setContentDescription(t(R.string.generic_loading));
+        status.setVisibility(habbodexAvailable ? View.VISIBLE : View.GONE);
+        FrameLayout.LayoutParams statusParams = new FrameLayout.LayoutParams(dp(22), dp(22), Gravity.TOP | Gravity.START);
+        statusParams.setMargins(dp(12), dp(12), dp(12), 0);
+        hero.addView(status, statusParams);
+        wrap.addView(hero, lp(-1, dp(136), 0, 0, 0, 12));
+        loadBadgeImage(hero, image, badgeImageUrl(code));
 
-        LinearLayout infoGrid = new LinearLayout(this);
-        infoGrid.setOrientation(LinearLayout.VERTICAL);
-        wrap.addView(infoGrid, lp(-1, -2, 0, 0, 0, 0));
-        infoGrid.addView(photoInfoCard(t(R.string.name), name, "", ""));
-        infoGrid.addView(photoInfoCard(t(R.string.description), desc, "", ""));
-        infoGrid.addView(photoInfoCard(t(R.string.obtained), created.isEmpty() ? "" : niceDateOnly(created), "", ""));
-        if (!owners.isEmpty()) infoGrid.addView(photoInfoCard(t(R.string.total_owners), formatNumericText(owners), "", ""));
-        infoGrid.addView(photoInfoCard(t(R.string.code), code, "", ""));
+        TextView codeView = text(code, 12, accentTextColor(), true);
+        codeView.setPadding(dp(10), dp(5), dp(10), dp(5));
+        codeView.setBackground(round(subtleSurfaceColor(), dp(9), dialogStrokeColor(), 1));
+        LinearLayout.LayoutParams codeParams = lp(-2, -2, 0, 0, 0, 8);
+        codeParams.gravity = Gravity.CENTER_HORIZONTAL;
+        wrap.addView(codeView, codeParams);
+        TextView title = habboText("", 24, true);
+        title.setGravity(Gravity.CENTER);
+        title.setTextColor(primaryTextColor());
+        title.setIncludeFontPadding(true);
+        wrap.addView(title, lp(-1, -2, 0, 0, 0, 4));
+        TextView description = text("", 14, themeMutedColor(), false);
+        description.setGravity(Gravity.CENTER);
+        description.setIncludeFontPadding(true);
+        wrap.addView(description, lp(-1, -2, 2, 2, 2, 14));
+        LinearLayout metrics = collectionContent(wrap);
+        bindBadgeDetails(title, description, metrics, badge, null, initialRarity);
 
-        showTrackedDialog(dialog);
+        showProfileDetailDialog(dialog, scroll);
         Window shownWindow = dialog.getWindow();
         if (shownWindow != null) {
             shownWindow.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            WindowManager.LayoutParams params = new WindowManager.LayoutParams();
-            params.copyFrom(shownWindow.getAttributes());
-            params.width = (int) (getResources().getDisplayMetrics().widthPixels * 0.92f);
-            params.height = WindowManager.LayoutParams.WRAP_CONTENT;
-            shownWindow.setAttributes(params);
+            shownWindow.setLayout(Math.min(getResources().getDisplayMetrics().widthPixels - dp(28), dp(450)), -2);
+        }
+        if (!habbodexAvailable) {
+            dialog.setOnDismissListener(v -> appDialogs.remove(dialog));
+            return;
+        }
+
+        Future<?> request = executor.submit(() -> {
+            JSONObject details = null;
+            try {
+                Object response = getJsonAny(BadgeDetails.API + enc(code) + "?withOwnerCount=true");
+                details = BadgeDetails.forHotel(response, code, hotel);
+            } catch (InterruptedException cancelled) {
+                Thread.currentThread().interrupt();
+                return;
+            } catch (Exception error) {
+                AppDiagnostics.failure("badge_details", error);
+            }
+            JSONObject info = details;
+            HabbodexProfilePage.Rarity reported = BadgeDetails.rarity(info);
+            HabbodexProfilePage.Rarity current = reported == HabbodexProfilePage.Rarity.ANY ? initialRarity : reported;
+            runOnUiThread(() -> {
+                if (!dialog.isShowing()) return;
+                status.setVisibility(View.GONE);
+                bindBadgeDetails(title, description, metrics, badge, info, current);
+                if (info != null && metrics.getChildCount() > 0) motion.show(metrics, .14f, 12, 0L);
+            });
+            if (info == null || current != HabbodexProfilePage.Rarity.ANY || profileId.isEmpty()) return;
+            String name = firstText(info, "name");
+            if (name.isEmpty()) name = firstText(badge, "name", "title");
+            if (name.isEmpty()) return;
+            HabbodexProfilePage.Rarity classified = findBadgeRarity(profileId, name, code, info);
+            if (classified != HabbodexProfilePage.Rarity.ANY) runOnUiThread(() -> {
+                if (dialog.isShowing()) bindBadgeDetails(title, description, metrics, badge, info, classified);
+            });
+        });
+        dialog.setOnDismissListener(v -> {
+            request.cancel(true);
+            appDialogs.remove(dialog);
+        });
+    }
+
+    private HabbodexProfilePage.Rarity findBadgeRarity(String profileId, String name, String code, JSONObject info) {
+        HabbodexProfilePage.Rarity[] categories = HabbodexProfilePage.Rarity.values();
+        // Query the provider for the category. Owner counts only determine which end to check first.
+        boolean commonFirst = BadgeDetails.count(info, "ownerCount", "trackedOwnerCount") >= 1_000;
+        HabbodexProfilePage.Section section = HabbodexProfilePage.Section.BADGES;
+        try {
+            for (int i = 1; i < categories.length && habbodexAvailable; i++) {
+                HabbodexProfilePage.Rarity category = categories[commonFirst ? categories.length - i : i];
+                String url = HabbodexProfilePage.url(profileId, section, 1, name, false, false, category,
+                        HabbodexProfilePage.Sort.LATEST);
+                HabbodexProfilePage page = HabbodexProfilePage.decode(getJsonAny(url), 1, section.limit);
+                for (JSONObject item : page.items) {
+                    if (code.equalsIgnoreCase(firstText(item, "code", "badgeCode"))) return category;
+                }
+            }
+        } catch (InterruptedException cancelled) {
+            Thread.currentThread().interrupt();
+        } catch (Exception error) {
+            AppDiagnostics.failure("badge_rarity", error);
+        }
+        return HabbodexProfilePage.Rarity.ANY;
+    }
+
+    private void bindBadgeDetails(TextView title, TextView description, LinearLayout metrics,
+                                  JSONObject badge, JSONObject info, HabbodexProfilePage.Rarity rarity) {
+        String name = firstText(info, "name");
+        if (name.isEmpty()) name = firstText(badge, "name", "title", "code", "badgeCode");
+        String desc = firstText(info, "description");
+        if (desc.isEmpty()) desc = firstText(badge, "description", "desc");
+        title.setText(name);
+        description.setText(desc);
+        description.setVisibility(desc.isEmpty() ? View.GONE : View.VISIBLE);
+        metrics.removeAllViews();
+
+        String discovered = firstText(info, "foundAt");
+        if (discovered.isEmpty()) discovered = firstText(badge, "foundAt");
+        badgeDetailMetric(metrics, R.string.badge_found_at, niceDateOnly(discovered));
+        if (rarity != HabbodexProfilePage.Rarity.ANY) {
+            TextView value = badgeDetailMetric(metrics, R.string.profile_badge_filter_rarity, t(rarity.label));
+            int tint = badgeRarityColor(rarity);
+            value.setTextColor(lightTheme ? mixColor(tint, Color.BLACK, .44f) : mixColor(tint, Color.WHITE, .26f));
+            value.setPadding(dp(9), dp(4), dp(9), dp(4));
+            value.setBackground(round(mixColor(subtleSurfaceColor(), tint, lightTheme ? .16f : .23f),
+                    dp(8), Color.TRANSPARENT, 0));
+        }
+
+        long officialCount = BadgeDetails.count(info, "ownerCount");
+        long trackedCount = BadgeDetails.count(info, "trackedOwnerCount");
+        double coverage = BadgeDetails.trackedShare(officialCount, trackedCount);
+        if (officialCount < 0 && trackedCount < 0) {
+            officialCount = BadgeDetails.count(badge, "ownerCount", "totalOwners", "owners", "count");
+            trackedCount = BadgeDetails.count(badge, "trackedOwnerCount");
+            coverage = BadgeDetails.trackedShare(officialCount, trackedCount);
+        } else if (officialCount < 0) {
+            officialCount = BadgeDetails.count(badge, "ownerCount", "totalOwners", "owners", "count");
+        } else if (trackedCount < 0) {
+            trackedCount = BadgeDetails.count(badge, "trackedOwnerCount");
+        }
+        if (officialCount >= 0) {
+            String count = formatCount(officialCount);
+            if (!Double.isNaN(coverage)) {
+                NumberFormat percent = NumberFormat.getPercentInstance(uiLocaleForHotel(currentHotelKey));
+                percent.setMinimumFractionDigits(1);
+                percent.setMaximumFractionDigits(1);
+                count = tr(R.string.badge_owner_coverage, count, percent.format(coverage));
+            }
+            badgeDetailMetric(metrics, R.string.badge_total_owners, count);
+        }
+        if (trackedCount >= 0) badgeDetailMetric(metrics, R.string.badge_tracked_owners, formatCount(trackedCount));
+        badgeDetailMetric(metrics, R.string.obtained, niceDateOnly(badgeObtainedDate(badge)));
+    }
+
+    private TextView badgeDetailMetric(LinearLayout metrics, int label, String value) {
+        if (value.isEmpty()) return null;
+        LinearLayout tile = new LinearLayout(this);
+        tile.setOrientation(LinearLayout.VERTICAL);
+        tile.setPadding(dp(14), dp(10), dp(14), dp(10));
+        tile.setBackground(round(subtleSurfaceColor(), dp(14), dialogStrokeColor(), 1));
+        TextView heading = text(t(label), 12, themeMutedColor(), false);
+        heading.setIncludeFontPadding(true);
+        tile.addView(heading, lp(-1, -2, 0, 0, 0, 4));
+        TextView data = text(value, 15, primaryTextColor(), true);
+        data.setIncludeFontPadding(true);
+        tile.addView(data, lp(-2, -2, 0, 0, 0, 0));
+        metrics.addView(tile, lp(-1, -2, 0, 0, 0, 8));
+        return data;
+    }
+
+    private int badgeRarityColor(HabbodexProfilePage.Rarity rarity) {
+        switch (rarity) {
+            case UNIQUE: return 0xffeab450;
+            case LEGENDARY: return 0xffea5973;
+            case MYTHIC: return 0xffa474f0;
+            case EPIC: return 0xff528be4;
+            case RARE: return 0xff4fb680;
+            case UNCOMMON: return 0xffec965f;
+            default: return themeMutedColor();
         }
     }
 
@@ -17096,7 +18691,22 @@ public class MainActivity extends Activity {
             ProfileResult last = profileHistory.peekLast();
             if (sameProfile(last, activeRenderedProfile)) return;
         }
-        profileHistory.addLast(copyProfileResult(activeRenderedProfile));
+        ProfileResult source = activeProfileSource;
+        if (source == null || !sameProfile(source, activeRenderedProfile)) source = activeRenderedProfile;
+        ProfileResult saved;
+        synchronized (source) {
+            saved = copyProfileResult(source);
+            saved.historyRequested = source.historyRequested;
+            if (source.officialFallback != null) {
+                synchronized (source.officialFallback) {
+                    saved.officialFallback = copyProfileResult(source.officialFallback);
+                }
+            }
+        }
+        saved.friendsTabPage = activeRenderedProfile.friendsTabPage;
+        saved.badgesTabPage = activeRenderedProfile.badgesTabPage;
+        saved.hideAchievementBadges = activeRenderedProfile.hideAchievementBadges;
+        profileHistory.addLast(saved);
         while (profileHistory.size() > PROFILE_HISTORY_LIMIT) profileHistory.removeFirst();
     }
 
@@ -17113,12 +18723,28 @@ public class MainActivity extends Activity {
         return ProfileSnapshots.copy(src);
     }
 
+    private ProfileResult copyProfileForDisplay(ProfileResult source) {
+        if (!habbodexAvailable && source.officialFallback != null) {
+            synchronized (source.officialFallback) {
+                ProfileResult result = ProfileSnapshots.forDisplay(source.officialFallback);
+                result.hideAchievementBadges = source.hideAchievementBadges;
+                return result;
+            }
+        }
+        return ProfileSnapshots.forDisplay(source);
+    }
+
     @Override public void onBackPressed() {
         if (!handleAppBack()) super.onBackPressed();
     }
 
     private boolean handleAppBack() {
+        if (openingLoad != null) return false;
         if (accessGateReason != AccessGateReason.NONE) return true;
+        if (tutorialOverlayView != null && tutorialOverlayView.getParent() == screen) {
+            tutorialOverlayView.performClick();
+            return true;
+        }
         if (profileSearchDialog != null && profileSearchDialog.isShowing()) {
             dismissProfileSearchDialog();
             return true;
@@ -17137,19 +18763,22 @@ public class MainActivity extends Activity {
             ProfileResult previous = profileHistory.removeLast();
             previous.searchToken = activeSearchToken;
             previous.photosLoading = previous.stylesLoading = previous.mottosLoading = previous.friendsLoading = previous.removedFriendsLoading = previous.badgesLoading = false;
-            activeProfileSource = copyProfileResult(previous);
+            activeProfileSource = previous;
+            if (previous.officialFallback == null) previous.officialFallback = createOfficialFallback(previous);
+            previous.officialFallback.searchToken = activeSearchToken;
             String previousHotel = normalizeHotelKey(previous.hotelKey);
             if (!previousHotel.isEmpty()) {
                 currentHotelKey = previousHotel;
                 getSharedPreferences(PREFS, MODE_PRIVATE).edit().putString(PREF_HOTEL, currentHotelKey).apply();
             }
             updateSelectedHotelHeaderFlag();
-            activeRenderedProfile = previous;
+            activeRenderedProfile = copyProfileForDisplay(previous);
             currentLoadedNick = normalizeNickKey(previous.name);
             setSearchTextProgrammatically(previous.name == null ? "" : previous.name);
             clearSearchFocus();
             setStatusMessage("");
-            renderProfile(previous);
+            renderProfile(activeRenderedProfile);
+            refreshOpenProfileAvailability();
             friendPresence.refreshNow();
             return true;
         }
@@ -17193,9 +18822,9 @@ public class MainActivity extends Activity {
     private TextView dialogButton(String label) {
         TextView v = habboText(label, 15, true);
         v.setGravity(Gravity.CENTER);
-        v.setTextColor(accentOnColor());
+        v.setTextColor(primaryTextColor());
         v.setPadding(dp(12), 0, dp(12), 0);
-        v.setBackground(grad(dp(14), purple2, purple));
+        v.setBackground(accentButtonBackground(dp(14)));
         return v;
     }
 
@@ -17493,17 +19122,16 @@ public class MainActivity extends Activity {
 
         FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(-1, -2, Gravity.TOP | Gravity.CENTER_HORIZONTAL);
         bp.setMargins(dp(14), dp(18), dp(14), 0);
-        banner.setTranslationY(-dp(90));
-        banner.setAlpha(0f);
         screen.addView(banner, bp);
         banner.bringToFront();
-        banner.animate().translationY(0).alpha(1f).setDuration(220).start();
+        motion.show(banner, 0f, -18, 0L);
         uiHandler.postDelayed(() -> {
-            try {
-                banner.animate().translationY(-dp(90)).alpha(0f).setDuration(220).withEndAction(() -> {
-                    try { screen.removeView(banner); } catch(Exception ignored) {}
-                }).start();
-            } catch(Exception ignored) {}
+            if (!banner.isAttachedToWindow()) return;
+            motion.finish(banner);
+            if (animationsEnabled()) {
+                banner.animate().translationY(-dp(18)).alpha(0f).setDuration(220L)
+                        .withEndAction(() -> detachViewFromParent(banner)).start();
+            } else detachViewFromParent(banner);
         }, 4200L);
     }
 
@@ -17661,7 +19289,7 @@ public class MainActivity extends Activity {
     }
 
     private void showFavoriteProfilesDialog() {
-        final Dialog dialog = new Dialog(this);
+        final Dialog dialog = new Dialog(this, R.style.AppTheme);
         activeFavoriteProfilesDialog = dialog;
         dialog.setOnDismissListener(ignored -> {
             if (activeFavoriteProfilesDialog == dialog) {
@@ -17722,17 +19350,7 @@ public class MainActivity extends Activity {
         render[0].run();
         bindFavoritesPullRefresh(full, sv, wrap, favoritesPullIndicator, render[0]);
 
-        showTrackedDialog(dialog);
-        Window w = dialog.getWindow();
-        if (w != null) {
-            w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
-            WindowManager.LayoutParams params = new WindowManager.LayoutParams();
-            params.copyFrom(w.getAttributes());
-            params.width = WindowManager.LayoutParams.MATCH_PARENT;
-            params.height = WindowManager.LayoutParams.MATCH_PARENT;
-            w.setWindowAnimations(0);
-            w.setAttributes(params);
-        }
+        showFullScreenDialog(dialog, full);
     }
 
     private LinearLayout favoritesPullRefreshIndicator() {
@@ -17826,8 +19444,8 @@ public class MainActivity extends Activity {
     private void resetFavoritesPullIndicator(View elasticView, LinearLayout indicator, CircularPullProgressView progress, TextView label) {
         if (progress != null) progress.setProgressPct(0);
         if (label != null) label.setText(t(R.string.favorites_pull));
-        if (elasticView != null) elasticView.animate().translationY(0f).setDuration(190L).start();
-        if (indicator != null) indicator.animate().alpha(0f).translationY(-dp(44)).setDuration(180L).withEndAction(() -> indicator.setVisibility(View.GONE)).start();
+        if (elasticView != null) moveViewVertically(elasticView, 0f, 190L);
+        if (indicator != null) dismissPullIndicator(indicator, 44);
     }
 
     private void refreshFavoritesFromPull(Runnable refreshRender) {
@@ -18053,6 +19671,12 @@ public class MainActivity extends Activity {
     }
 
     private void bindProfileCardOpenAndHold(final View target, final String nick, final String hotelKey, final String fallbackFigure, final String uniqueId, final Runnable openAction) {
+        bindProfileCardOpenAndHold(target, nick, hotelKey, fallbackFigure, uniqueId, false, openAction);
+    }
+
+    private void bindProfileCardOpenAndHold(final View target, final String nick, final String hotelKey,
+                                            final String fallbackFigure, final String uniqueId,
+                                            boolean banned, final Runnable openAction) {
         if (target == null) return;
         target.setClickable(true);
         final Runnable[] holdTask = new Runnable[1];
@@ -18070,7 +19694,7 @@ public class MainActivity extends Activity {
                 if (holdTask[0] != null) uiHandler.removeCallbacks(holdTask[0]);
                 holdTask[0] = () -> {
                     fired[0] = true;
-                    showMiniProfilePreviewDialog(nick, hotelKey, fallbackFigure, uniqueId);
+                    showMiniProfilePreviewDialog(nick, hotelKey, fallbackFigure, uniqueId, banned);
                 };
                 uiHandler.postDelayed(holdTask[0], 500L);
                 return true;
@@ -18097,7 +19721,83 @@ public class MainActivity extends Activity {
         });
     }
 
-    private void showMiniProfilePreviewDialog(final String nick, final String hotelKey, final String fallbackFigure, final String uniqueId) {
+    private final class MiniProfileHeader extends FrameLayout {
+        final LinearLayout overview = new LinearLayout(MainActivity.this);
+        final LinearLayout names = new LinearLayout(MainActivity.this);
+        private boolean expanded, sliding;
+
+        MiniProfileHeader() {
+            super(MainActivity.this);
+            overview.setOrientation(LinearLayout.VERTICAL);
+            names.setOrientation(LinearLayout.VERTICAL);
+            names.setVisibility(View.INVISIBLE);
+            addView(overview, new FrameLayout.LayoutParams(-1, -2));
+            addView(names, new FrameLayout.LayoutParams(-1, -1));
+        }
+
+        @Override protected void onMeasure(int widthSpec, int heightSpec) {
+            // Only the avatar, name and motto determine the height of either page.
+            measureChild(overview, widthSpec, heightSpec);
+            int width = resolveSize(overview.getMeasuredWidth(), widthSpec);
+            int height = resolveSize(overview.getMeasuredHeight(), heightSpec);
+            names.measure(MeasureSpec.makeMeasureSpec(width, MeasureSpec.EXACTLY),
+                    MeasureSpec.makeMeasureSpec(height, MeasureSpec.EXACTLY));
+            setMeasuredDimension(width, height);
+        }
+
+        void showNames(boolean show) {
+            if (show == expanded || sliding) return;
+            expanded = show;
+            View entering = show ? names : overview;
+            View leaving = show ? overview : names;
+            leaving.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_NO_HIDE_DESCENDANTS);
+            entering.setImportantForAccessibility(View.IMPORTANT_FOR_ACCESSIBILITY_AUTO);
+            entering.setVisibility(View.VISIBLE);
+            Runnable finish = () -> {
+                leaving.setVisibility(View.INVISIBLE);
+                leaving.setTranslationX(0f);
+                entering.setTranslationX(0f);
+                sliding = false;
+            };
+            if (!animationsEnabled() || getWidth() == 0) {
+                finish.run();
+                return;
+            }
+            sliding = true;
+            float offset = show ? getWidth() : -getWidth();
+            entering.setTranslationX(offset);
+            android.view.animation.Interpolator easing = new android.view.animation.DecelerateInterpolator();
+            leaving.animate().translationX(-offset).setDuration(340L).setInterpolator(easing).start();
+            entering.animate().translationX(0f).setDuration(340L).setInterpolator(easing).withEndAction(finish).start();
+        }
+    }
+
+    private void populateMiniProfileNames(MiniProfileHeader header, List<JSONObject> records) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(uiIconButton("back", t(R.string.back), () -> header.showNames(false)),
+                new LinearLayout.LayoutParams(dp(44), dp(44)));
+        TextView title = habboText(t(R.string.previous_names) + " (" + formatCount(records.size()) + ")", 17, true);
+        LinearLayout.LayoutParams titleParams = new LinearLayout.LayoutParams(0, -2, 1f);
+        titleParams.setMarginStart(dp(12));
+        bar.addView(title, titleParams);
+        header.names.addView(bar, lp(-1, -2, 0, 0, 0, 10));
+
+        ScrollView scroll = new ScrollView(this);
+        scroll.setVerticalScrollBarEnabled(true);
+        scroll.setScrollbarFadingEnabled(false);
+        tintScrollBar(scroll);
+        LinearLayout items = new LinearLayout(this);
+        items.setOrientation(LinearLayout.VERTICAL);
+        items.setPaddingRelative(0, 0, dp(8), 0);
+        scroll.addView(items, new ScrollView.LayoutParams(-1, -2));
+        header.names.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
+        for (JSONObject record : records) items.addView(previousNameRow(record));
+        ViewCompat.setAccessibilityPaneTitle(header.names, t(R.string.previous_names));
+    }
+
+    private void showMiniProfilePreviewDialog(final String nick, final String hotelKey, final String fallbackFigure,
+                                              final String uniqueId, boolean bannedFromCard) {
         final Dialog dialog = new Dialog(this);
         LinearLayout rootDialog = new LinearLayout(this);
         rootDialog.setOrientation(LinearLayout.VERTICAL);
@@ -18106,9 +19806,11 @@ public class MainActivity extends Activity {
         dialog.setContentView(rootDialog);
         applySafeAreaInsets(dialog.getWindow(), rootDialog);
 
+        MiniProfileHeader header = new MiniProfileHeader();
+        rootDialog.addView(header, new LinearLayout.LayoutParams(-1, -2));
         FrameLayout avatarWrap = new FrameLayout(this);
         avatarWrap.setPadding(dp(8), dp(2), dp(8), dp(2));
-        rootDialog.addView(avatarWrap, lp(-1, dp(190), 0, 0, 0, 10));
+        header.overview.addView(avatarWrap, lp(-1, dp(190), 0, 0, 0, 10));
 
         ImageView avatar = new ImageView(this);
         avatar.setAdjustViewBounds(true);
@@ -18129,18 +19831,26 @@ public class MainActivity extends Activity {
         favLp.rightMargin = dp(8);
         avatarWrap.addView(favoriteBtn, favLp);
 
+        View showNames = uiIconButton("back", t(R.string.previous_names), () -> header.showNames(true));
+        showNames.setRotation(180f);
+        showNames.setVisibility(View.GONE);
+        FrameLayout.LayoutParams namesButton = new FrameLayout.LayoutParams(dp(44), dp(44), Gravity.TOP | Gravity.LEFT);
+        namesButton.topMargin = dp(8);
+        namesButton.leftMargin = dp(8);
+        avatarWrap.addView(showNames, namesButton);
+
         TextView name = habboText(nick == null || nick.trim().isEmpty() ? t(R.string.profile) : nick.trim(), 24, true);
         name.setGravity(Gravity.CENTER);
         name.setTextColor(accentTextColor());
-        rootDialog.addView(name, lp(-1, -2, 0, 0, 0, 8));
+        header.overview.addView(name, lp(-1, -2, 0, 0, 0, 8));
 
-        ProgressBar miniLoader = new ProgressBar(this);
+        ProgressBar miniLoader = loadingSpinner(android.R.attr.progressBarStyle);
         miniLoader.setIndeterminate(true);
-        if (Build.VERSION.SDK_INT >= 21) miniLoader.setIndeterminateTintList(ColorStateList.valueOf(purple));
+        miniLoader.setIndeterminateTintList(ColorStateList.valueOf(accentTextColor()));
         LinearLayout loaderLine = new LinearLayout(this);
         loaderLine.setGravity(Gravity.CENTER);
         loaderLine.addView(miniLoader, new LinearLayout.LayoutParams(dp(30), dp(30)));
-        rootDialog.addView(loaderLine, lp(-1, dp(38), 0, 0, 0, 10));
+        header.overview.addView(loaderLine, lp(-1, dp(38), 0, 0, 0, 10));
 
         TextView motto = habboText("", 15, false);
         motto.setOnClickListener(v -> copyMissionText(motto.getText().toString()));
@@ -18149,25 +19859,25 @@ public class MainActivity extends Activity {
         motto.setMaxLines(3);
         motto.setEllipsize(TextUtils.TruncateAt.END);
         motto.setVisibility(View.GONE);
-        rootDialog.addView(motto, lp(-1, -2, 0, 0, 0, 10));
+        header.overview.addView(motto, lp(-1, -2, 0, 0, 0, 10));
 
         LinearLayout badges = new LinearLayout(this);
         badges.setGravity(Gravity.CENTER);
         badges.setOrientation(LinearLayout.HORIZONTAL);
         rootDialog.addView(badges, lp(-1, -2, 0, 0, 0, 10));
+        if (bannedFromCard) badges.addView(profileBadge(t(R.string.profile_banned), "ban", red));
 
         LinearLayout stats = new LinearLayout(this);
         stats.setOrientation(LinearLayout.VERTICAL);
         rootDialog.addView(stats, lp(-1, -2, 0, 0, 0, 12));
 
-        stats.addView(miniStatRow("status_offline", t(R.string.status), "", "", false));
+        stats.addView(miniPresenceRow(false, bannedFromCard));
         stats.addView(miniStatRow("clock", t(R.string.last_login), "", "", false));
         stats.addView(miniStatRow("calendar", t(R.string.creation), "", "", false));
 
         final MiniProfilePreview[] loaded = new MiniProfilePreview[1];
 
         TextView openFull = dialogButton(t(R.string.open_full_profile));
-        openFull.setBackground(grad(dp(14), purple2, purple));
         rootDialog.addView(openFull, lp(-1, dp(48), 0, 0, 0, 0));
         openFull.setOnClickListener(v -> {
             dialog.dismiss();
@@ -18189,7 +19899,7 @@ public class MainActivity extends Activity {
             favoriteBtn.setBackground(new FavoriteStarDrawable(isFavoriteProfile(pr)));
         });
 
-        showTrackedDialog(dialog);
+        showProfileDetailDialog(dialog, rootDialog);
         Window w = dialog.getWindow();
         if (w != null) {
             w.setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
@@ -18200,15 +19910,17 @@ public class MainActivity extends Activity {
             w.setAttributes(params);
         }
 
-        executor.execute(() -> {
-            MiniProfilePreview data = fetchMiniProfilePreview(nick, hotelKey, fallbackFigure, uniqueId);
+        Future<?> loadingPreview = executor.submit(() -> {
+            MiniProfilePreview data = fetchMiniProfilePreview(nick, hotelKey, initialFigure, uniqueId, bannedFromCard);
             runOnUiThread(() -> {
                 try {
-                    if (!dialog.isShowing() || data == null) return;
+                    if (activityDestroyed || !dialog.isShowing()) return;
                     loaded[0] = data;
-                    if (data.figure != null && !data.figure.trim().isEmpty()) loadAvatarImage(avatar, avatarFull(data.figure, 2));
+                    if (!data.figure.isEmpty() && !data.figure.equals(initialFigure)) {
+                        loadAvatarImageKeepingCurrent(avatar, avatarFull(data.figure, 2));
+                    }
                     loaderLine.setVisibility(View.GONE);
-                    name.setText(data.nick == null || data.nick.trim().isEmpty() ? nick : data.nick);
+                    if (!data.nick.isEmpty()) name.setText(data.nick);
                     String mission = data.motto == null ? "" : data.motto.trim();
                     if (mission.isEmpty()) {
                         motto.setText("");
@@ -18236,12 +19948,31 @@ public class MainActivity extends Activity {
                             redBorder ? 2 : 1
                     ));
                     stats.removeAllViews();
-                    stats.addView(miniStatRow(data.online ? "status_online" : "status_offline", t(R.string.status), data.online ? t(R.string.online) : t(R.string.offline), "", redBorder));
+                    boolean online = data.presence == PresenceRepository.State.ONLINE;
+                    stats.addView(miniPresenceRow(online, redBorder));
                     stats.addView(miniStatRow("clock", t(R.string.last_login), niceDate(data.lastAccess), timeAgoText(data.lastAccess), redBorder));
                     stats.addView(miniStatRow("calendar", t(R.string.creation), niceDateOnly(data.memberSince), timeAgoText(data.memberSince), redBorder));
+                    if (online || !data.lastAccess.isEmpty() || !data.memberSince.isEmpty()) {
+                        motion.show(stats, .14f, 12, 0L);
+                    }
                 } catch(Exception ignored) {}
             });
+            List<JSONObject> names = fetchMiniProfilePreviousNames(data);
+            if (!names.isEmpty()) runOnUiThread(() -> {
+                if (activityDestroyed || !dialog.isShowing()) return;
+                populateMiniProfileNames(header, names);
+                showNames.setVisibility(View.VISIBLE);
+            });
         });
+        dialog.setOnDismissListener(dismissed -> {
+            loadingPreview.cancel(true);
+            appDialogs.remove(dialog);
+        });
+    }
+
+    private LinearLayout miniPresenceRow(boolean online, boolean redBorder) {
+        return miniStatRow(online ? "status_online" : "status_offline", t(R.string.status),
+                t(online ? R.string.online : R.string.offline), "", redBorder);
     }
 
     private LinearLayout miniStatRow(String icon, String label, String value, String tooltip, boolean redBorder) {
@@ -18252,12 +19983,11 @@ public class MainActivity extends Activity {
         row.setLayoutParams(lp(-1, dp(54), 0, 0, 0, 7));
         row.setBackground(round(lightTheme ? Color.rgb(250,250,250) : Color.argb(20,255,255,255), dp(18), redBorder ? Color.argb(130, 255, 64, 64) : (lightTheme ? Color.rgb(218,218,218) : Color.argb(30,255,255,255)), 1));
 
-        if ("status".equals(icon) || "status_online".equals(icon) || "status_offline".equals(icon)) {
+        if ("status_online".equals(icon) || "status_offline".equals(icon)) {
             ImageView iv = new ImageView(this);
             iv.setScaleType(ImageView.ScaleType.CENTER_INSIDE);
             row.addView(iv, new LinearLayout.LayoutParams(dp(20), dp(20)));
-            boolean onlineStatusIcon = "status_online".equals(icon) || (value != null && value.trim().equalsIgnoreCase(t(R.string.online)));
-            Glide.with(this).asGif().load(onlineStatusIcon ? R.drawable.online : R.drawable.offline).into(iv);
+            loadPresenceIndicator(iv, "status_online".equals(icon));
         } else {
             IconView iv = new IconView(this, icon);
             row.addView(iv, new LinearLayout.LayoutParams(dp(18), dp(18)));
@@ -18307,72 +20037,78 @@ public class MainActivity extends Activity {
         if (mainScroll != null) mainScroll.post(() -> mainScroll.scrollTo(0, 0));
     }
 
-    private MiniProfilePreview fetchMiniProfilePreview(String nick, String hotelKey, String fallbackFigure, String uniqueId) {
+    private MiniProfilePreview fetchMiniProfilePreview(String nick, String hotelKey, String fallbackFigure,
+                                                       String uniqueId, boolean bannedFromCard) {
         MiniProfilePreview out = new MiniProfilePreview();
         out.nick = nick == null ? "" : nick.trim();
         out.figure = fallbackFigure == null ? "" : fallbackFigure.trim();
         out.uniqueId = uniqueId == null ? "" : uniqueId.trim();
         out.hotelKey = normalizeHotelKey(hotelKey);
         if (out.hotelKey.isEmpty()) out.hotelKey = currentHotelKey;
-        try {
-            String lookupName = out.nick;
-            JSONObject publicObj = lookupName.isEmpty()
-                    ? null
-                    : validProfileObject(tryJson("https://" + hotelDomain(out.hotelKey) + "/api/public/users?name=" + enc(lookupName)));
-            if (publicObj != null && !out.uniqueId.isEmpty() && !isSameProfileId(out.uniqueId, publicObj)) {
-                publicObj = null;
-            }
-            JSONObject officialUser = publicObj == null && !out.uniqueId.isEmpty()
-                    ? validProfileObject(tryJson(
-                            "https://" + hotelDomain(out.hotelKey) + "/api/public/users/" + enc(out.uniqueId)
-                    ))
-                    : null;
-            JSONObject complement = null;
-            JSONObject base = firstObject(validProfileObject(publicObj), validProfileObject(officialUser));
-            if (base == null) {
-                complement = !out.uniqueId.isEmpty()
-                        ? fetchDirectHabbodexProfile(out.uniqueId)
-                        : resolveHabbodexProfileFromSuggestions(
-                                fetchHabbodexSuggestions(out.nick, out.hotelKey),
-                                out.nick
-                        );
-                base = complement;
-            }
-            if (base == null) return out;
+        JSONObject base = MiniProfileLookup.find(publicUsersRepository, out.hotelKey, out.uniqueId, out.nick,
+                name -> fetchArchivedMiniProfile(name, out.hotelKey));
+        out.banned = bannedFromCard || resolveBannedFromHistoricalData(base);
+        out.presence = out.banned ? PresenceRepository.State.OFFLINE : PresenceRepository.readState(base);
+        if (base == null) return out;
 
-            String realId = firstText(base, "uniqueId", "id", "habboId");
-            if (!realId.isEmpty()) out.uniqueId = realId;
-
-            String realNick = firstText(base, "name", "username", "habboName");
-            if (!realNick.isEmpty()) out.nick = realNick;
-
-            String fig = firstText(base, "figureString", "figure", "figure_string");
-            if (fig.isEmpty() && publicObj != null) fig = firstText(publicObj, "figureString", "figure", "figure_string");
-            if (!fig.isEmpty()) out.figure = fig;
-
-            out.motto = firstText(base, "motto", "mission");
-            if (out.motto.isEmpty() && publicObj != null) out.motto = firstText(publicObj, "motto", "mission");
-
-            out.online = optBoolAny(base, false, "online", "isOnline");
-            if (publicObj != null && publicObj.has("online")) out.online = publicObj.optBoolean("online", out.online);
-
-            out.privateProfile = !optBoolAny(base, true, "profileVisible", "isProfileVisible", "visible");
-            if (publicObj != null && publicObj.has("profileVisible")) out.privateProfile = !publicObj.optBoolean("profileVisible", true);
-            out.banned = publicObj == null
-                    && officialUser == null
-                    && resolveBannedFromHistoricalData(complement);
-            out.privateProfile = out.banned
-                    ? false
-                    : resolveProfilePrivate(publicObj, officialUser, complement, null);
-            if (out.banned) out.online = false;
-
-            out.memberSince = firstText(base, "memberSince", "creationTime", "createdAt", "registeredAt", "created_at", "registerDate", "registrationDate");
-            if (out.memberSince.isEmpty() && publicObj != null) out.memberSince = firstText(publicObj, "memberSince", "creationTime", "createdAt", "registeredAt", "created_at", "registerDate", "registrationDate");
-
-            out.lastAccess = firstText(base, "lastAccessTime", "lastLoginTime", "lastOnline", "lastVisit");
-            if (out.lastAccess.isEmpty() && publicObj != null) out.lastAccess = firstText(publicObj, "lastAccessTime", "lastLoginTime", "lastOnline", "lastVisit");
-        } catch(Exception ignored) {}
+        String id = firstText(base, "uniqueId", "habboUniqueId", "id", "habboId");
+        if (!id.isEmpty()) out.uniqueId = id;
+        String name = firstText(base, "name", "username", "habboName");
+        if (!name.isEmpty()) out.nick = name;
+        String figure = firstText(base, "figureString", "figure", "figure_string");
+        if (!figure.isEmpty()) out.figure = figure;
+        out.privateProfile = !out.banned && Boolean.FALSE.equals(explicitProfileVisibility(base));
+        out.motto = firstText(base, "motto", "mission");
+        out.memberSince = firstText(base, "memberSince", "creationTime", "createdAt", "registeredAt",
+                "created_at", "registerDate", "registrationDate");
+        out.lastAccess = firstText(base, "lastAccessTime", "lastLoginTime", "lastOnline", "lastVisit");
+        if (hasNamedListDeep(base, "previousNames")) {
+            out.previousNames = extractPreviousNamesFromUser(base);
+        }
         return out;
+    }
+
+    private List<JSONObject> fetchMiniProfilePreviousNames(MiniProfilePreview preview) {
+        ArrayList<JSONObject> records = preview.previousNames;
+        records.removeIf(record -> firstText(record, "name", "oldName", "username").isEmpty());
+        if (!records.isEmpty() || !debugHabbodexEnabled || preview.uniqueId.isEmpty()
+                || Thread.currentThread().isInterrupted()) return records;
+        try {
+            String url = habbodexListUrl(preview.uniqueId, "previous-names", 1, 100);
+            Object response = fetchHabbodexViaWebViewOnce(url, HabbodexRequest.MINI_PROFILE);
+            records = decodeMiniProfilePreviousNames(response);
+        } catch (InterruptedException cancelled) {
+            Thread.currentThread().interrupt();
+        } catch (Exception error) {
+            AppDiagnostics.failure("mini_profile_previous_names", error);
+        }
+        return records;
+    }
+
+    private ArrayList<JSONObject> decodeMiniProfilePreviousNames(Object response) throws JSONException {
+        JSONObject payload = response instanceof JSONArray ? new JSONObject().put("result", response)
+                : response instanceof JSONObject ? unwrap((JSONObject) response) : null;
+        if (payload == null || HabbodexProfilePage.hasProviderError(payload)) return new ArrayList<>();
+        ArrayList<JSONObject> names = extractDirectHistoryItems(payload, "previousNames");
+        names.removeIf(record -> firstText(record, "name", "oldName", "username").isEmpty());
+        return names;
+    }
+
+    private JSONObject fetchArchivedMiniProfile(String nick, String hotel) {
+        if (!debugHabbodexEnabled || (habbodexAvailabilityKnown && !habbodexAvailable)) return null;
+        try {
+            Object response = fetchHabbodexViaWebViewOnce(
+                    HabbodexProfilePage.userByNameUrl(nick, habbodexHotelCode(hotel)), HabbodexRequest.MINI_PROFILE);
+            if (response instanceof JSONObject) {
+                JSONObject data = (JSONObject) response;
+                if (!HabbodexProfilePage.hasProviderError(data)) return validProfileObject(data);
+            }
+        } catch (InterruptedException cancelled) {
+            Thread.currentThread().interrupt();
+        } catch (Exception error) {
+            AppDiagnostics.failure("mini_profile_fallback", error);
+        }
+        return null;
     }
 
 
@@ -18421,7 +20157,9 @@ public class MainActivity extends Activity {
 
     private static class MiniProfilePreview {
         String nick = "", figure = "", uniqueId = "", hotelKey = "br", motto = "", lastAccess = "", memberSince = "";
-        boolean online = false, privateProfile = false, banned = false;
+        ArrayList<JSONObject> previousNames = new ArrayList<>();
+        PresenceRepository.State presence = PresenceRepository.State.UNKNOWN;
+        boolean privateProfile, banned;
     }
 
     
@@ -18621,18 +20359,17 @@ public class MainActivity extends Activity {
             float left = x + (w - size) / 2f;
             float top = y + (h - size) / 2f;
             RectF r = new RectF(left, top, left + size, top + size);
-            p.setShader(new LinearGradient(r.left, r.top, r.right, r.bottom, purple2, purple, Shader.TileMode.CLAMP));
+            p.setColor(appearanceChoiceFillColor());
             p.setStyle(Paint.Style.FILL);
             c.drawRoundRect(r, dp(7), dp(7), p);
-            p.setShader(null);
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(dp(1));
-            p.setColor(Color.argb(85,255,255,255));
+            p.setColor(appearanceChoiceBorderColor());
             c.drawRoundRect(new RectF(r.left+1, r.top+1, r.right-1, r.bottom-1), dp(7), dp(7), p);
             p.setStyle(Paint.Style.STROKE);
             p.setStrokeWidth(dp(2));
             p.setStrokeCap(Paint.Cap.ROUND);
-            p.setColor(Color.WHITE);
+            p.setColor(primaryTextColor());
             float cx = r.centerX(), cy = r.centerY();
             float len = size * 0.22f;
             c.drawLine(cx - len, cy, cx + len, cy, p);
@@ -18666,177 +20403,6 @@ public class MainActivity extends Activity {
         @Override public void setAlpha(int alpha) { p.setAlpha(alpha); }
         @Override public void setColorFilter(android.graphics.ColorFilter cf) { p.setColorFilter(cf); }
         @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
-    }
-
-    public class BottomNavIconDrawable extends Drawable {
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        String type;
-        boolean selected;
-        BottomNavIconDrawable(String type, boolean selected) { this.type = type == null ? "home" : type; this.selected = selected; }
-
-        @Override public void draw(Canvas c) {
-            Rect b = getBounds();
-            float w = b.width(), h = b.height(), x = b.left, y = b.top, m = Math.min(w, h);
-            float cx = b.centerX(), cy = b.centerY();
-            int color = bottomNavIconColor(selected);
-
-            p.setShader(null);
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(2f, m * .085f));
-            p.setStrokeCap(Paint.Cap.ROUND);
-            p.setStrokeJoin(Paint.Join.ROUND);
-            p.setColor(color);
-
-            if ("home".equals(type)) {
-                // Lupa vetorial: grossa, arredondada, proporcional aos outros ícones e sem círculo interno.
-                float lensR = m * .215f;
-                float lx = cx - m * .075f;
-                float ly = cy - m * .070f;
-                float stroke = Math.max(3.0f, m * .102f);
-
-                p.setStyle(Paint.Style.STROKE);
-                p.setStrokeCap(Paint.Cap.ROUND);
-                p.setStrokeJoin(Paint.Join.ROUND);
-
-                // Leve base escura para dar profundidade sem criar novo círculo interno.
-                p.setStrokeWidth(stroke + Math.max(1.2f, m * .026f));
-                p.setColor(Color.argb(selected ? 105 : 86, 32, 0, 72));
-                c.drawCircle(lx, ly, lensR, p);
-                c.drawLine(lx + lensR * .72f, ly + lensR * .72f, cx + m * .265f, cy + m * .265f, p);
-
-                p.setStrokeWidth(stroke);
-                p.setColor(color);
-                c.drawCircle(lx, ly, lensR, p);
-                // O cabo começa fora da borda da lente para não sobrepor as linhas.
-                c.drawLine(lx + lensR * .82f, ly + lensR * .82f, cx + m * .265f, cy + m * .265f, p);
-            } else if ("visuals".equals(type)) {
-                // Ícone de camiseta minimalista para o provador de visuais.
-                Path shirt = new Path();
-                shirt.moveTo(x + w*.27f, y + h*.28f);
-                shirt.lineTo(x + w*.39f, y + h*.20f);
-                shirt.quadTo(x + w*.50f, y + h*.28f, x + w*.61f, y + h*.20f);
-                shirt.lineTo(x + w*.73f, y + h*.28f);
-                shirt.lineTo(x + w*.86f, y + h*.43f);
-                shirt.lineTo(x + w*.75f, y + h*.55f);
-                shirt.lineTo(x + w*.70f, y + h*.49f);
-                shirt.lineTo(x + w*.70f, y + h*.80f);
-                shirt.lineTo(x + w*.30f, y + h*.80f);
-                shirt.lineTo(x + w*.30f, y + h*.49f);
-                shirt.lineTo(x + w*.25f, y + h*.55f);
-                shirt.lineTo(x + w*.14f, y + h*.43f);
-                shirt.close();
-                if (selected) {
-                    p.setStyle(Paint.Style.FILL);
-                    p.setColor(color);
-                    c.drawPath(shirt, p);
-                } else {
-                    p.setStyle(Paint.Style.STROKE);
-                    p.setStrokeWidth(Math.max(2f, m * .075f));
-                    p.setColor(color);
-                    c.drawPath(shirt, p);
-                }
-            } else if ("heart".equals(type)) {
-                Path heart = new Path();
-                heart.moveTo(cx, cy + m*.27f);
-                heart.cubicTo(cx - m*.40f, cy + m*.02f, cx - m*.34f, cy - m*.25f, cx - m*.16f, cy - m*.25f);
-                heart.cubicTo(cx - m*.06f, cy - m*.25f, cx, cy - m*.17f, cx, cy - m*.12f);
-                heart.cubicTo(cx, cy - m*.17f, cx + m*.06f, cy - m*.25f, cx + m*.16f, cy - m*.25f);
-                heart.cubicTo(cx + m*.34f, cy - m*.25f, cx + m*.40f, cy + m*.02f, cx, cy + m*.27f);
-                heart.close();
-                if (selected) {
-                    p.setStyle(Paint.Style.FILL);
-                    p.setColor(color);
-                    c.drawPath(heart, p);
-                } else {
-                    p.setStyle(Paint.Style.STROKE);
-                    p.setStrokeWidth(Math.max(2.1f, m * .078f));
-                    p.setStrokeJoin(Paint.Join.ROUND);
-                    p.setStrokeCap(Paint.Cap.ROUND);
-                    p.setColor(color);
-                    c.drawPath(heart, p);
-                }
-            } else {
-                // Ícone tipo menu/hambúrguer minimalista, mais alto e proporcional aos outros.
-                p.setStrokeWidth(Math.max(2.2f, m*.09f));
-                p.setStyle(Paint.Style.STROKE);
-                p.setStrokeCap(Paint.Cap.ROUND);
-                p.setStrokeJoin(Paint.Join.ROUND);
-                p.setColor(color);
-                float left = x + w*.17f;
-                float right = x + w*.83f;
-                c.drawLine(left, y + h*.27f, right, y + h*.27f, p);
-                c.drawLine(left, y + h*.50f, right, y + h*.50f, p);
-                c.drawLine(left, y + h*.73f, right, y + h*.73f, p);
-            }
-        }
-        @Override public void setAlpha(int alpha) { p.setAlpha(alpha); }
-        @Override public void setColorFilter(android.graphics.ColorFilter cf) { p.setColorFilter(cf); }
-        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
-    }
-
-
-    public class AchievementSwitchDrawable extends Drawable {
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        boolean checked;
-        AchievementSwitchDrawable(boolean checked) { this.checked = checked; }
-
-        @Override public void draw(Canvas c) {
-            Rect b = getBounds();
-            float w = b.width(), h = b.height(), x = b.left, y = b.top;
-            float pad = Math.max(1f, h * .08f);
-            RectF track = new RectF(x + pad, y + pad, x + w - pad, y + h - pad);
-            float radius = track.height() / 2f;
-
-            p.setShader(null);
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(checked ? Color.rgb(39, 174, 96) : (lightTheme ? Color.rgb(210, 210, 214) : Color.rgb(55, 55, 64)));
-            c.drawRoundRect(track, radius, radius, p);
-
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(1f, h * .045f));
-            p.setColor(checked ? Color.rgb(39, 174, 96) : (lightTheme ? Color.rgb(196, 196, 200) : Color.rgb(72, 72, 82)));
-            c.drawRoundRect(track, radius, radius, p);
-
-            float knobRadius = track.height() * .42f;
-            float knobCx = checked ? (track.right - radius) : (track.left + radius);
-            float knobCy = track.centerY();
-
-            p.setStyle(Paint.Style.FILL);
-            p.setColor(Color.WHITE);
-            c.drawCircle(knobCx, knobCy, knobRadius, p);
-
-            p.setStyle(Paint.Style.STROKE);
-            p.setStrokeWidth(Math.max(1f, h * .035f));
-            p.setColor(checked ? Color.argb(35, 0, 0, 0) : (lightTheme ? Color.rgb(190,190,194) : Color.argb(80,255,255,255)));
-            c.drawCircle(knobCx, knobCy, knobRadius, p);
-        }
-
-        @Override public void setAlpha(int a){p.setAlpha(a);}
-        @Override public void setColorFilter(android.graphics.ColorFilter f){p.setColorFilter(f);}
-        @Override public int getOpacity(){return PixelFormat.TRANSLUCENT;}
-    }
-
-    private void drawRemovedTrash(Canvas c, Rect bounds, int color, float scaleFactor) {
-        Paint trashPaint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        trashPaint.setStyle(Paint.Style.STROKE); trashPaint.setStrokeCap(Paint.Cap.ROUND); trashPaint.setStrokeJoin(Paint.Join.ROUND); trashPaint.setColor(color);
-        float w=bounds.width(), h=bounds.height(); float scale=Math.min(w,h)*scaleFactor/512f; float ox=bounds.left+(w-512f*scale)/2f; float oy=bounds.top+(h-512f*scale)/2f;
-        trashPaint.setStrokeWidth(Math.max(2.3f, 18f*scale));
-        Path handle=new Path(); handle.moveTo(ox+210f*scale,oy+154f*scale); handle.lineTo(ox+210f*scale,oy+143f*scale); handle.cubicTo(ox+210f*scale,oy+134f*scale,ox+217f*scale,oy+127f*scale,ox+226f*scale,oy+127f*scale); handle.lineTo(ox+286f*scale,oy+127f*scale); handle.cubicTo(ox+295f*scale,oy+127f*scale,ox+302f*scale,oy+134f*scale,ox+302f*scale,oy+143f*scale); handle.lineTo(ox+302f*scale,oy+154f*scale); c.drawPath(handle,trashPaint);
-        c.drawRoundRect(new RectF(ox+123f*scale,oy+154f*scale,ox+389f*scale,oy+184f*scale),15f*scale,15f*scale,trashPaint);
-        Path body=new Path(); body.moveTo(ox+160f*scale,oy+194f*scale); body.lineTo(ox+160f*scale,oy+382f*scale); body.cubicTo(ox+160f*scale,oy+398f*scale,ox+173f*scale,oy+411f*scale,ox+189f*scale,oy+411f*scale); body.lineTo(ox+323f*scale,oy+411f*scale); body.cubicTo(ox+339f*scale,oy+411f*scale,ox+352f*scale,oy+398f*scale,ox+352f*scale,oy+382f*scale); body.lineTo(ox+352f*scale,oy+194f*scale); c.drawPath(body,trashPaint);
-        c.drawLine(ox+212f*scale,oy+246f*scale,ox+212f*scale,oy+356f*scale,trashPaint); c.drawLine(ox+256f*scale,oy+246f*scale,ox+256f*scale,oy+356f*scale,trashPaint); c.drawLine(ox+300f*scale,oy+246f*scale,ox+300f*scale,oy+356f*scale,trashPaint);
-    }
-
-    public class TrashTabDrawable extends Drawable {
-        Paint p = new Paint(Paint.ANTI_ALIAS_FLAG);
-        boolean active;
-        TrashTabDrawable(boolean active) { this.active = active; }
-        @Override public void draw(Canvas c) {
-            Rect b = getBounds();
-            int color = active ? purple : (lightTheme ? Color.rgb(59,7,91) : Color.WHITE);
-            drawRemovedTrash(c, b, color, .82f);
-        }
-        @Override public void setAlpha(int a){p.setAlpha(a);} @Override public void setColorFilter(android.graphics.ColorFilter f){p.setColorFilter(f);} @Override public int getOpacity(){return PixelFormat.TRANSLUCENT;}
     }
 
     public class FavoriteStarDrawable extends Drawable {
@@ -19025,9 +20591,13 @@ public class MainActivity extends Activity {
             if ("dot".equals(type)) { p.setStyle(Paint.Style.FILL); p.setColor(purple); c.drawCircle(cx,cy,m*.28f,p); return; }
             if ("lock".equals(type)) { RectF body = new RectF(cx-m*.26f, cy-m*.02f, cx+m*.26f, cy+m*.30f); c.drawRoundRect(body, m*.08f, m*.08f, p); c.drawArc(new RectF(cx-m*.22f, cy-m*.36f, cx+m*.22f, cy+m*.12f), 200, 140, false, p); return; }
             if ("ban".equals(type)) {
-                p.setStrokeWidth(Math.max(2f, m*.105f));
-                c.drawCircle(cx, cy, m*.34f, p);
-                c.drawLine(cx-m*.23f, cy-m*.23f, cx+m*.23f, cy+m*.23f, p);
+                p.setStyle(Paint.Style.FILL);
+                p.setColor(Color.BLACK);
+                p.setTypeface(habboTypeface());
+                p.setTextSize(m * .85f);
+                Rect glyph = new Rect();
+                p.getTextBounds("ª", 0, 1, glyph);
+                c.drawText("ª", cx - glyph.exactCenterX(), cy - glyph.exactCenterY(), p);
                 return;
             }
             if ("status".equals(type)) { p.setColor(Color.rgb(255,120,135)); c.drawCircle(cx,cy,m*.34f,p); p.setStyle(Paint.Style.FILL); p.setColor(Color.rgb(240,40,54)); c.drawCircle(cx,cy,m*.18f,p); return; }
@@ -19314,70 +20884,4 @@ public class MainActivity extends Activity {
         @Override public void setColorFilter(android.graphics.ColorFilter f){p.setColorFilter(f);}
         @Override public int getOpacity(){return PixelFormat.TRANSLUCENT;}
     }
-
-
-
-
-
-
-
-
-    public class TutorialOverlayDrawable extends Drawable {
-        private final FrameLayout host;
-        private final View target;
-        private final int padding;
-        private float pulse;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        TutorialOverlayDrawable(FrameLayout host,View target,int padding,int step) {
-            this.host=host; this.target=target; this.padding=padding;
-        }
-        void setPulse(float pulse) { this.pulse=pulse; }
-        @Override public void draw(Canvas canvas) { drawTutorialScrim(canvas,host,target,padding,pulse,paint); }
-        @Override public void setAlpha(int alpha) {}
-        @Override public void setColorFilter(ColorFilter filter) {}
-        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
-    }
-    public class ProfileTutorialOverlayDrawable extends Drawable {
-        private final FrameLayout host;
-        private final View target;
-        private final int padding;
-        private float pulse;
-        private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
-        ProfileTutorialOverlayDrawable(FrameLayout host,View target,int padding,int step) {
-            this.host=host; this.target=target; this.padding=padding;
-        }
-        void setPulse(float pulse) { this.pulse=pulse; }
-        @Override public void draw(Canvas canvas) { drawTutorialScrim(canvas,host,target,padding,pulse,paint); }
-        @Override public void setAlpha(int alpha) {}
-        @Override public void setColorFilter(ColorFilter filter) {}
-        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
-    }
-    private void drawTutorialScrim(Canvas canvas,FrameLayout host,View target,int padding,float pulse,Paint paint) {
-        RectF hole = tutorialTargetBounds(host,target,padding);
-        Path shade = new Path();
-        shade.setFillType(Path.FillType.EVEN_ODD);
-        shade.addRect(0,0,host.getWidth(),host.getHeight(),Path.Direction.CW);
-        if (hole != null) shade.addRoundRect(hole,dp(18),dp(18),Path.Direction.CW);
-        paint.setStyle(Paint.Style.FILL);
-        paint.setColor(Color.argb(180,7,9,14));
-        canvas.drawPath(shade,paint);
-        if (hole != null) {
-            paint.setStyle(Paint.Style.STROKE);
-            paint.setStrokeWidth(dp(2));
-            paint.setColor(adjustAlpha(pink,.7f+.2f*pulse));
-            canvas.drawRoundRect(hole,dp(18),dp(18),paint);
-        }
-    }
-    public class TutorialCardDrawable extends Drawable {
-        TutorialCardDrawable(int step) {}
-        @Override public void draw(Canvas canvas) {
-            GradientDrawable surface = round(dialogFillColor(),dp(24),dialogStrokeColor(),1);
-            surface.setBounds(getBounds());
-            surface.draw(canvas);
-        }
-        @Override public void setAlpha(int alpha) {}
-        @Override public void setColorFilter(ColorFilter filter) {}
-        @Override public int getOpacity() { return PixelFormat.TRANSLUCENT; }
-    }
-
 }

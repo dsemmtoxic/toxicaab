@@ -5,6 +5,7 @@ final class ProfileStateMerger {
         if (target == incoming) return true;
         if (incoming.snapshotVersion < target.snapshotVersion) return false;
         target.snapshotVersion = incoming.snapshotVersion;
+        target.officialOnly = incoming.officialOnly;
         target.recordSignatures.clear();
         target.recordSignatures.putAll(incoming.recordSignatures);
         int friendsPage = target.friendsTabPage, badgesPage = target.badgesTabPage;
@@ -39,6 +40,7 @@ final class ProfileStateMerger {
         target.friends = incoming.friends;
         target.oldFriends = incoming.oldFriends;
         target.rooms = incoming.rooms;
+        target.roomsTotal = incoming.roomsTotal;
         target.oldRooms = incoming.oldRooms;
         target.groups = incoming.groups;
         target.badges = incoming.badges;
@@ -89,7 +91,6 @@ final class ProfileStateMerger {
         target.photosRemoteNextPage = incoming.photosRemoteNextPage;
         target.photosRemotePaged = incoming.photosRemotePaged;
         target.mottosNextPage = incoming.mottosNextPage;
-        target.mottosTotal = incoming.mottosTotal;
         target.mottosHasMore = incoming.mottosHasMore;
         target.mottosLoading = incoming.mottosLoading;
         target.mottosRetryAfterMs = incoming.mottosRetryAfterMs;

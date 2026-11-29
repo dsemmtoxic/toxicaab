@@ -6,8 +6,17 @@ import java.util.*;
 final class ProfileSnapshots {
     private static final java.util.concurrent.atomic.AtomicLong versions = new java.util.concurrent.atomic.AtomicLong();
     static ProfileResult copy(ProfileResult src) {
+        return copy(src, true);
+    }
+
+    static ProfileResult forDisplay(ProfileResult src) {
+        return copy(src, false);
+    }
+
+    private static ProfileResult copy(ProfileResult src, boolean includeBadgeLookup) {
         ProfileResult c = new ProfileResult();
         if (src == null) return c;
+        c.officialOnly = src.officialOnly;
         c.friendsLoadFailed = src.friendsLoadFailed;
         c.removedFriendsLoadFailed = src.removedFriendsLoadFailed;
         c.badgesLoadFailed = src.badgesLoadFailed;
@@ -30,9 +39,10 @@ final class ProfileSnapshots {
         c.suggest = json(src.suggest);
         c.dexProfile = json(src.dexProfile);
         c.officialProfile = json(src.officialProfile);
-        c.officialBadgeLookup = new HashMap<>(); 
-        for (Map.Entry<String, JSONObject> e : src.officialBadgeLookup.entrySet()) {
-            c.officialBadgeLookup.put(e.getKey(), json(e.getValue()));
+        if (includeBadgeLookup) {
+            for (Map.Entry<String, JSONObject> e : src.officialBadgeLookup.entrySet()) {
+                c.officialBadgeLookup.put(e.getKey(), json(e.getValue()));
+            }
         }
         c.previousNames = signedList(src.previousNames, c);
         c.previousMottos = signedList(src.previousMottos, c);
@@ -41,6 +51,7 @@ final class ProfileSnapshots {
         c.friends = signedList(src.friends, c);
         c.oldFriends = signedList(src.oldFriends, c);
         c.rooms = signedList(src.rooms, c);
+        c.roomsTotal = src.roomsTotal;
         c.oldRooms = signedList(src.oldRooms, c);
         c.groups = signedList(src.groups, c);
         c.badges = signedList(src.badges, c);
@@ -91,7 +102,6 @@ final class ProfileSnapshots {
         c.photosRemoteNextPage = src.photosRemoteNextPage;
         c.photosRemotePaged = src.photosRemotePaged;
         c.mottosNextPage = src.mottosNextPage;
-        c.mottosTotal = src.mottosTotal;
         c.mottosHasMore = src.mottosHasMore;
         c.mottosLoading = src.mottosLoading;
         c.mottosRetryAfterMs = src.mottosRetryAfterMs;

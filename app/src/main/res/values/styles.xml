@@ -10,4 +10,8 @@
         <item name="android:windowDrawsSystemBarBackgrounds">true</item>
         <item name="android:windowDisablePreview">false</item>
     </style>
+    <style name="MainActivityThemeBase" parent="AppTheme">
+        <item name="android:windowBackground">@drawable/toxic_starting_window</item>
+    </style>
+    <style name="MainActivityTheme" parent="MainActivityThemeBase" />
 </resources>

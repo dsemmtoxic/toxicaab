@@ -37,6 +37,7 @@
     <string name="online">Online</string>
     <string name="offline">Offline</string>
     <string name="last_login">Last login</string>
+    <string name="last_access">Last access</string>
     <string name="creation">Created</string>
     <string name="friends">Friends</string>
     <string name="removed">Removed</string>
@@ -92,7 +93,7 @@
     <string name="profile_tutorial_looks_title">View the look</string>
     <string name="profile_tutorial_looks_body">Hold the avatar to see the outfit items.</string>
     <string name="profile_tutorial_favorite_title">Favorite profiles</string>
-    <string name="profile_tutorial_favorite_body">Tap the star to save the profile.</string>
+    <string name="profile_tutorial_favorite_body">Tap the heart to save the profile.</string>
     <string name="profile_tutorial_friend_title">Friend profiles</string>
     <string name="profile_tutorial_friend_body">Tap to open a profile. Hold to see the mini profile.</string>
     <string name="visual_item_tutorial_title">Item information</string>
@@ -238,7 +239,6 @@
     <string name="room_limit">Limit</string>
     <string name="retry_section">Try again</string>
     <string name="appearance">Appearance</string>
-    <string name="appearance_preview">Make Toxic yours</string>
     <string name="appearance_theme">Theme</string>
     <string name="theme_light">Light</string>
     <string name="theme_dark">Dark</string>
@@ -248,6 +248,7 @@
     <string name="shape_soft">Soft</string>
     <string name="shape_round">Rounded</string>
     <string name="compact_layout">Compact layout</string>
+    <string name="app_animations">App animations</string>
     <string name="settings_notifications">Notifications</string>
     <string name="settings_app">App</string>
     <string name="replay_tutorial">View tutorial</string>
@@ -302,4 +303,44 @@
     <string name="value_no">No</string>
     <string name="photo_show_likes">Show likes</string>
     <string name="photo_hide_likes">Hide likes</string>
+
+    <string name="profile_friend_search_hint">Friend nickname</string>
+    <string name="profile_friends_online_only">Online only</string>
+    <string name="profile_badge_search_hint">Badge name</string>
+    <string name="profile_deleted_photos">Deleted photos</string>
+    <string name="profile_deleted_photos_empty">No deleted photos found.</string>
+    <string name="profile_room_deleted">Deleted room</string>
+    <string name="profile_collection_failed">Couldn’t load this section.</string>
+    <string name="profile_previous_page">Previous page</string>
+    <string name="profile_next_page">Next page</string>
+    <string name="profile_badge_rarity_any">Any rarity</string>
+    <string name="profile_badge_rarity_unique">Unique</string>
+    <string name="profile_badge_rarity_legendary">Legendary</string>
+    <string name="profile_badge_rarity_mythic">Mythic</string>
+    <string name="profile_badge_rarity_epic">Epic</string>
+    <string name="profile_badge_rarity_rare">Rare</string>
+    <string name="profile_badge_rarity_uncommon">Uncommon</string>
+    <string name="profile_badge_rarity_common">Common</string>
+    <string name="profile_badge_sort_latest">Most recent</string>
+    <string name="profile_badge_sort_rarest">Rarest first</string>
+    <string name="profile_badge_sort_common">Most common first</string>
+    <string name="profile_removed_photos">Removed</string>
+    <string name="profile_badge_filter_rarity">Rarity</string>
+    <string name="profile_badge_filter_sort">Sort order</string>
+    <string name="profile_friend_search_minimum">Enter at least %1$d characters to search.</string>
+    <string name="hotel_photo_feed_title">Hotel photos</string>
+    <string name="badge_found_at">Discovered</string>
+    <string name="badge_total_owners">Total owners</string>
+    <string name="badge_tracked_owners">Tracked owners</string>
+    <string name="badge_owner_coverage">%1$s (%2$s tracked)</string>
+    <string name="settings_acknowledgments">Acknowledgments</string>
+    <string name="app_starting">Opening Toxic</string>
+    <string name="profile_tutorial_photo_title">Open a photo</string>
+    <string name="profile_tutorial_photo_body">Tap a profile photo to see it full size and view its details.</string>
+    <string name="profile_tutorial_badge_title">Badge details</string>
+    <string name="profile_tutorial_badge_body">Tap a badge to see its name, description and other available details.</string>
+    <string name="additional_data_problem">The app is having trouble showing additional data right now.</string>
+    <string name="reconnect_additional_data">Reconnect additional data</string>
+    <string name="reconnecting_additional_data">Reconnecting additional data</string>
+    <string name="reconnect_wait">Try again in a moment.</string>
 </resources>

@@ -22,7 +22,12 @@ final class ClothingDetails {
                 && (!item.has("error") || item.isNull("error") || Boolean.FALSE.equals(item.opt("error")))
                 && item.optJSONObject("localeNames") != null;
     }
-    static JSONObject primary(JSONObject item) { return item == null ? null : item.optJSONObject("_habboDexDetails"); }
+    static JSONObject primary(JSONObject item) {
+        if (item == null) return null;
+        JSONObject details = item.optJSONObject("_habboDexDetails");
+        if (details != null) return details;
+        return valid(item, code(item)) ? item : null;
+    }
     static String image(JSONObject item, boolean icon) {
         JSONObject data = primary(item);
         String code = code(data);

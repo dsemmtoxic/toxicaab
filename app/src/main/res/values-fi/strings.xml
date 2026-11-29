@@ -37,6 +37,7 @@
     <string name="online">Paikalla</string>
     <string name="offline">Poissa</string>
     <string name="last_login">Viimeisin kirjautuminen</string>
+    <string name="last_access">Viimeisin käynti</string>
     <string name="creation">Luotu</string>
     <string name="friends">Kaverit</string>
     <string name="removed">Poistetut</string>
@@ -92,7 +93,7 @@
     <string name="profile_tutorial_looks_title">Näytä tyyli</string>
     <string name="profile_tutorial_looks_body">Pidä avataria painettuna nähdäksesi vaatteet.</string>
     <string name="profile_tutorial_favorite_title">Lisää suosikiksi</string>
-    <string name="profile_tutorial_favorite_body">Tallenna profiili napauttamalla tähteä.</string>
+    <string name="profile_tutorial_favorite_body">Tallenna profiili napauttamalla sydäntä.</string>
     <string name="profile_tutorial_friend_title">Ystävien profiilit</string>
     <string name="profile_tutorial_friend_body">Avaa profiili napauttamalla. Näytä miniprofiili pitämällä painettuna.</string>
     <string name="visual_item_tutorial_title">Vaatteen tiedot</string>
@@ -238,7 +239,6 @@
     <string name="room_limit">Raja</string>
     <string name="retry_section">Yritä uudelleen</string>
     <string name="appearance">Ulkoasu</string>
-    <string name="appearance_preview">Toxic omalla tyylilläsi</string>
     <string name="appearance_theme">Teema</string>
     <string name="theme_light">Vaalea</string>
     <string name="theme_dark">Tumma</string>
@@ -248,6 +248,7 @@
     <string name="shape_soft">Pehmeä</string>
     <string name="shape_round">Pyöreä</string>
     <string name="compact_layout">Tiivis näkymä</string>
+    <string name="app_animations">Sovelluksen animaatiot</string>
     <string name="settings_notifications">Ilmoitukset</string>
     <string name="settings_app">Sovellus</string>
     <string name="replay_tutorial">Näytä opastus</string>
@@ -302,4 +303,44 @@
     <string name="value_no">Ei</string>
     <string name="photo_show_likes">Näytä tykkääjät</string>
     <string name="photo_hide_likes">Piilota tykkääjät</string>
+
+    <string name="profile_friend_search_hint">Kaverin nimi</string>
+    <string name="profile_friends_online_only">Vain paikalla olevat</string>
+    <string name="profile_badge_search_hint">Merkin nimi</string>
+    <string name="profile_deleted_photos">Poistetut kuvat</string>
+    <string name="profile_deleted_photos_empty">Poistettuja kuvia ei löytynyt.</string>
+    <string name="profile_room_deleted">Poistettu huone</string>
+    <string name="profile_collection_failed">Osiota ei voitu ladata.</string>
+    <string name="profile_previous_page">Edellinen sivu</string>
+    <string name="profile_next_page">Seuraava sivu</string>
+    <string name="profile_badge_rarity_any">Kaikki harvinaisuudet</string>
+    <string name="profile_badge_rarity_unique">Ainutlaatuinen</string>
+    <string name="profile_badge_rarity_legendary">Legendaarinen</string>
+    <string name="profile_badge_rarity_mythic">Myyttinen</string>
+    <string name="profile_badge_rarity_epic">Eeppinen</string>
+    <string name="profile_badge_rarity_rare">Harvinainen</string>
+    <string name="profile_badge_rarity_uncommon">Epätavallinen</string>
+    <string name="profile_badge_rarity_common">Tavallinen</string>
+    <string name="profile_badge_sort_latest">Uusimmat ensin</string>
+    <string name="profile_badge_sort_rarest">Harvinaisimmat ensin</string>
+    <string name="profile_badge_sort_common">Tavallisimmat ensin</string>
+    <string name="profile_removed_photos">Poistetut</string>
+    <string name="profile_badge_filter_rarity">Harvinaisuus</string>
+    <string name="profile_badge_filter_sort">Järjestys</string>
+    <string name="profile_friend_search_minimum">Kirjoita hakuun vähintään %1$d merkkiä.</string>
+    <string name="hotel_photo_feed_title">Hotellin kuvat</string>
+    <string name="badge_found_at">Löydetty</string>
+    <string name="badge_total_owners">Omistajia yhteensä</string>
+    <string name="badge_tracked_owners">Seuratut omistajat</string>
+    <string name="badge_owner_coverage">%1$s (%2$s seurannassa)</string>
+    <string name="settings_acknowledgments">Kiitokset</string>
+    <string name="app_starting">Avataan Toxic</string>
+    <string name="profile_tutorial_photo_title">Avaa kuva</string>
+    <string name="profile_tutorial_photo_body">Napauta profiilikuvaa, niin näet sen suurempana ja voit tarkastella sen tietoja.</string>
+    <string name="profile_tutorial_badge_title">Merkin tiedot</string>
+    <string name="profile_tutorial_badge_body">Napauta merkkiä nähdäksesi sen nimen, kuvauksen ja muut saatavilla olevat tiedot.</string>
+    <string name="additional_data_problem">Sovelluksella on tällä hetkellä vaikeuksia näyttää lisätietoja.</string>
+    <string name="reconnect_additional_data">Yhdistä uudelleen lisätietoihin</string>
+    <string name="reconnecting_additional_data">Yhdistetään uudelleen lisätietoihin</string>
+    <string name="reconnect_wait">Yritä hetken kuluttua uudelleen.</string>
 </resources>

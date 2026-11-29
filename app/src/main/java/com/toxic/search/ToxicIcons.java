@@ -9,7 +9,7 @@ import android.graphics.Rect;
 import android.graphics.RectF;
 import android.graphics.drawable.Drawable;
 
-/** Small, resolution-independent outline icons shared by navigation and settings. */
+/** Small, resolution-independent icons shared by the app. */
 final class ToxicIcons extends Drawable {
     private final String name;
     private final Paint paint = new Paint(Paint.ANTI_ALIAS_FLAG);
@@ -46,10 +46,41 @@ final class ToxicIcons extends Drawable {
                 canvas.drawArc(8, 3, 16, 15, 180, 180, false, paint);
                 canvas.drawLine(12, 14, 12, 17, paint);
                 break;
+            case "unlock":
+                canvas.drawRoundRect(5, 10, 19, 21, 2, 2, paint);
+                canvas.drawArc(8, 3, 16, 11, 180, 180, false, paint);
+                line(canvas, 8, 7, 8, 10);
+                line(canvas, 12, 14, 12, 17);
+                break;
+            case "key":
+                canvas.drawCircle(8, 8, 4, paint);
+                path(canvas, 11, 11, 19, 19, 21, 17);
+                line(canvas, 16, 16, 18, 14);
+                break;
+            case "member":
+                canvas.drawCircle(12, 8, 3.5f, paint);
+                Path member = new Path();
+                member.moveTo(5, 20);
+                member.cubicTo(5, 12, 19, 12, 19, 20);
+                canvas.drawPath(member, paint);
+                break;
+            case "shield":
+                paint.setStyle(Paint.Style.FILL);
+                path(canvas, 12, 3, 20, 6, 20, 12, 18, 17, 12, 21, 6, 17, 4, 12, 4, 6, 12, 3);
+                paint.setStyle(Paint.Style.STROKE);
+                break;
+            case "crown":
+                path(canvas, 3, 7, 8, 11, 12, 5, 16, 11, 21, 7, 18.5f, 17, 5.5f, 17, 3, 7);
+                line(canvas, 6, 20, 18, 20);
+                break;
             case "close":
                 line(canvas, 6, 6, 18, 18); line(canvas, 18, 6, 6, 18); break;
             case "arrow":
                 path(canvas, 9, 6, 15, 12, 9, 18); break;
+            case "external":
+                path(canvas, 13, 4, 20, 4, 20, 11);
+                path(canvas, 20, 4, 10, 14);
+                path(canvas, 10, 6, 4, 6, 4, 20, 18, 20, 18, 14); break;
             case "home":
                 path(canvas, 3, 10, 12, 3, 21, 10, 21, 20, 15, 20, 15, 13, 9, 13, 9, 20, 3, 20, 3, 10); break;
             case "heart":
@@ -59,6 +90,7 @@ final class ToxicIcons extends Drawable {
                 heart.cubicTo(3, 2, 10, 2, 12, 7);
                 heart.cubicTo(14, 2, 21, 2, 21, 8);
                 heart.cubicTo(21, 13, 14, 18, 12, 20);
+                heart.close();
                 canvas.drawPath(heart, paint); break;
             case "visuals":
                 path(canvas, 8, 3, 3, 6, 5, 11, 8, 10, 8, 21, 16, 21, 16, 10, 19, 11, 21, 6, 16, 3);
@@ -71,6 +103,13 @@ final class ToxicIcons extends Drawable {
                 canvas.drawArc(new RectF(4, 4, 21, 21), 210, 305, false, paint);
                 path(canvas, 3, 3, 3, 9, 8, 9);
                 path(canvas, 12, 7, 12, 12, 16, 14); break;
+            case "reconnect":
+                RectF orbit = new RectF(4, 4, 20, 20);
+                canvas.drawArc(orbit, 198, 151, false, paint);
+                canvas.drawArc(orbit, 18, 151, false, paint);
+                path(canvas, 20, 4.7f, 19.85f, 10.45f, 14.3f, 9.9f);
+                path(canvas, 4, 19.3f, 4.15f, 13.55f, 9.7f, 14.1f);
+                break;
             case "star":
                 Path star = new Path();
                 for (int i = 0; i < 10; i++) {

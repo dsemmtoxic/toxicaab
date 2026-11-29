@@ -37,6 +37,7 @@
     <string name="online">Online</string>
     <string name="offline">Offline</string>
     <string name="last_login">Ultimo accesso</string>
+    <string name="last_access">Ultimo accesso</string>
     <string name="creation">Creazione</string>
     <string name="friends">Amici</string>
     <string name="removed">Rimossi</string>
@@ -92,7 +93,7 @@
     <string name="profile_tutorial_looks_title">Guarda il look</string>
     <string name="profile_tutorial_looks_body">Tieni premuto l’avatar per vedere i capi.</string>
     <string name="profile_tutorial_favorite_title">Aggiungi ai preferiti</string>
-    <string name="profile_tutorial_favorite_body">Tocca la stella per salvare il profilo.</string>
+    <string name="profile_tutorial_favorite_body">Tocca il cuore per salvare il profilo.</string>
     <string name="profile_tutorial_friend_title">Profili degli amici</string>
     <string name="profile_tutorial_friend_body">Tocca per aprire un profilo. Tieni premuto per vedere il mini profilo.</string>
     <string name="visual_item_tutorial_title">Informazioni sul capo</string>
@@ -238,7 +239,6 @@
     <string name="room_limit">Limite</string>
     <string name="retry_section">Riprova</string>
     <string name="appearance">Aspetto</string>
-    <string name="appearance_preview">Toxic a modo tuo</string>
     <string name="appearance_theme">Tema</string>
     <string name="theme_light">Chiaro</string>
     <string name="theme_dark">Scuro</string>
@@ -248,6 +248,7 @@
     <string name="shape_soft">Morbida</string>
     <string name="shape_round">Rotonda</string>
     <string name="compact_layout">Interfaccia compatta</string>
+    <string name="app_animations">Animazioni dell’app</string>
     <string name="settings_notifications">Notifiche</string>
     <string name="settings_app">Applicazione</string>
     <string name="replay_tutorial">Rivedi tutorial</string>
@@ -302,4 +303,44 @@
     <string name="value_no">No</string>
     <string name="photo_show_likes">Mostra Mi piace</string>
     <string name="photo_hide_likes">Nascondi Mi piace</string>
+
+    <string name="profile_friend_search_hint">Nome dell’amico</string>
+    <string name="profile_friends_online_only">Solo online</string>
+    <string name="profile_badge_search_hint">Nome del distintivo</string>
+    <string name="profile_deleted_photos">Foto eliminate</string>
+    <string name="profile_deleted_photos_empty">Nessuna foto eliminata trovata.</string>
+    <string name="profile_room_deleted">Stanza eliminata</string>
+    <string name="profile_collection_failed">Impossibile caricare questa sezione.</string>
+    <string name="profile_previous_page">Pagina precedente</string>
+    <string name="profile_next_page">Pagina successiva</string>
+    <string name="profile_badge_rarity_any">Qualsiasi rarità</string>
+    <string name="profile_badge_rarity_unique">Unico</string>
+    <string name="profile_badge_rarity_legendary">Leggendario</string>
+    <string name="profile_badge_rarity_mythic">Mitico</string>
+    <string name="profile_badge_rarity_epic">Epico</string>
+    <string name="profile_badge_rarity_rare">Raro</string>
+    <string name="profile_badge_rarity_uncommon">Non comune</string>
+    <string name="profile_badge_rarity_common">Comune</string>
+    <string name="profile_badge_sort_latest">Più recenti</string>
+    <string name="profile_badge_sort_rarest">Prima i più rari</string>
+    <string name="profile_badge_sort_common">Prima i più comuni</string>
+    <string name="profile_removed_photos">Eliminate</string>
+    <string name="profile_badge_filter_rarity">Rarità</string>
+    <string name="profile_badge_filter_sort">Ordine di visualizzazione</string>
+    <string name="profile_friend_search_minimum">Digita almeno %1$d caratteri per cercare.</string>
+    <string name="hotel_photo_feed_title">Foto dell\'hotel</string>
+    <string name="badge_found_at">Scoperto il</string>
+    <string name="badge_total_owners">Proprietari totali</string>
+    <string name="badge_tracked_owners">Proprietari registrati</string>
+    <string name="badge_owner_coverage">%1$s (%2$s registrati)</string>
+    <string name="settings_acknowledgments">Ringraziamenti</string>
+    <string name="app_starting">Apertura di Toxic</string>
+    <string name="profile_tutorial_photo_title">Apri una foto</string>
+    <string name="profile_tutorial_photo_body">Tocca una foto del profilo per ingrandirla e vederne i dettagli.</string>
+    <string name="profile_tutorial_badge_title">Dettagli del distintivo</string>
+    <string name="profile_tutorial_badge_body">Tocca un distintivo per vedere il nome, la descrizione e le altre informazioni disponibili.</string>
+    <string name="additional_data_problem">Al momento l’app ha difficoltà a mostrare i dati aggiuntivi.</string>
+    <string name="reconnect_additional_data">Riconnetti i dati aggiuntivi</string>
+    <string name="reconnecting_additional_data">Riconnessione ai dati aggiuntivi</string>
+    <string name="reconnect_wait">Riprova tra poco.</string>
 </resources>
