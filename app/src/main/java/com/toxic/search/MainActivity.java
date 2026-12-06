@@ -235,7 +235,6 @@ public class MainActivity extends Activity {
     private final String habbodexWebBridgeToken = UUID.randomUUID().toString();
     private final AtomicInteger habbodexWebRequestSeq = new AtomicInteger(0);
     private static final long HABBODEX_WEB_BOOT_TIMEOUT_MS = 12_000L;
-    private static final long HABBODEX_PROBE_TIMEOUT_MS = 3_500L;
     private static final long HABBODEX_FEED_TIMEOUT_MS = 4_000L;
     private static final long HABBODEX_MINI_PROFILE_TIMEOUT_MS = 4_500L;
     private static final long HABBODEX_MINI_PROFILE_HISTORY_TIMEOUT_MS = 6_000L;
@@ -2339,7 +2338,7 @@ public class MainActivity extends Activity {
         if (show && checking && appInForeground && animationsEnabled()) {
             if (reconnectAnimator == null) {
                 reconnectAnimator = ObjectAnimator.ofFloat(reconnectIcon, View.ROTATION, 0f, 360f);
-                reconnectAnimator.setDuration(800);
+                reconnectAnimator.setDuration(1_600L);
                 reconnectAnimator.setInterpolator(new android.view.animation.LinearInterpolator());
                 reconnectAnimator.setRepeatCount(ValueAnimator.INFINITE);
                 reconnectAnimator.start();
@@ -13279,27 +13278,9 @@ public class MainActivity extends Activity {
     }
 
     private boolean probeHabbodexEndpoints(String hotel) throws InterruptedException {
-        try {
-            Object suggestions = fetchHabbodexViaWebViewOnce(habbodexSuggestUrl("Habbo", hotel), HabbodexRequest.CHECK);
-            if (HabbodexProfilePage.isSuggestionResponse(suggestions)) return true;
-        } catch (InterruptedException cancelled) {
-            throw cancelled;
-        } catch (Exception unavailable) {
-            AppDiagnostics.failure("availability_suggestions", unavailable);
-        }
-        if (SystemClock.elapsedRealtime() < habbodexRateLimitedUntilMs) return false;
-        try {
-            Object photos = fetchHabbodexViaWebViewOnce(
-                    HabbodexProfilePage.hotelPhotosUrl(habbodexHotelCode(hotel), 1, 1), HabbodexRequest.CHECK);
-            HabbodexProfilePage page = HabbodexProfilePage.decode(photos, 1, 1);
-            return page.items.isEmpty() ? page.total <= 0
-                    : page.items.stream().anyMatch(photo -> !hotelPhotoKey(photo).isEmpty());
-        } catch (InterruptedException cancelled) {
-            throw cancelled;
-        } catch (Exception unavailable) {
-            AppDiagnostics.failure("availability_photos", unavailable);
-            return false;
-        }
+        return HabbodexAvailability.check(habbodexSuggestUrl("Habbo", hotel),
+                url -> fetchHabbodexViaWebViewOnce(url, HabbodexRequest.CHECK),
+                () -> debugHabbodexEnabled && SystemClock.elapsedRealtime() >= habbodexRateLimitedUntilMs);
     }
 
     private synchronized void finishHabbodexCheck(int run, int generation, long revision, boolean available) {
@@ -13646,7 +13627,7 @@ public class MainActivity extends Activity {
         }
         long timeout;
         switch (request) {
-            case CHECK: timeout = HABBODEX_PROBE_TIMEOUT_MS; break;
+            case CHECK: timeout = HabbodexAvailability.responseTimeoutMs(url); break;
             case PHOTO_FEED: timeout = HABBODEX_FEED_TIMEOUT_MS; break;
             case MINI_PROFILE: timeout = HABBODEX_MINI_PROFILE_TIMEOUT_MS; break;
             case MINI_PROFILE_HISTORY: timeout = HABBODEX_MINI_PROFILE_HISTORY_TIMEOUT_MS; break;
