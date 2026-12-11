@@ -33,6 +33,14 @@ final class ClothingDetails {
         String code = code(data);
         return code.isEmpty() ? "" : "https://habbodex.com/images/furni/"+code+"/"+code+(icon ? "_icon" : "")+".png";
     }
+    static String catalogueIcon(JSONObject item) {
+        JSONObject data = primary(item);
+        if (data == null) return "";
+        String code = code(data);
+        long revision = data.optLong("revision", 0);
+        if (code.isEmpty() || revision <= 0) return "";
+        return "https://images.habbo.com/dcr/hof_furni/" + revision + "/" + code + "_icon.png";
+    }
     static String hotelKey(String hotel) {
         String key = hotel == null ? "" : hotel.toLowerCase(Locale.ROOT);
         return "com".equals(key) || "en".equals(key) ? "us" : key;
@@ -56,6 +64,17 @@ final class ClothingDetails {
     static String collection(JSONObject data,String hotel) {
         JSONObject line=data==null?null:data.optJSONObject("line");
         return line==null?"":localized(line.optJSONObject("localeNames"),hotel);
+    }
+    static String collectionIcon(JSONObject data) {
+        if (data == null) return "";
+        JSONObject line = data.optJSONObject("line");
+        String icon = line == null ? "" : line.optString("icon", "").trim();
+        if (!icon.matches("[0-9]{1,6}")) icon = data.optString("iconCode", "").trim();
+        return icon.matches("[0-9]{1,6}") ? "https://images.habbo.com/c_images/catalogue/icon_" + icon + ".png" : "";
+    }
+    static String releaseDate(JSONObject data) {
+        String foundAt = data == null ? "" : data.optString("foundAt", "").trim();
+        return foundAt.matches("\\d{4}-\\d{2}-\\d{2}(?:T.+)?") ? foundAt.substring(0, 10) : "";
     }
     static JSONObject hotelInfo(JSONObject data, String hotel) {
         JSONObject badge=data==null?null:data.optJSONObject("badgeInfo");

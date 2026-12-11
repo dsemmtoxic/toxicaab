@@ -28,6 +28,7 @@
     <string name="visual_item_info">Artikelinformationen</string>
     <string name="loading_item_info">Informationen werden geladen...</string>
     <string name="item_name">Name des Looks</string>
+    <string name="item_release_date">Veröffentlichungsdatum</string>
     <string name="collection">Kollektion</string>
     <string name="image">Bild</string>
     <string name="disclaimer1">Diese Anwendung ist weder mit Sulake Corporation Oy oder ihren verbundenen Unternehmen verbunden noch von ihnen unterstützt, gesponsert oder ausdrücklich genehmigt.</string>
@@ -342,5 +343,9 @@
     <string name="additional_data_problem">Die App kann zusätzliche Daten momentan nur eingeschränkt anzeigen.</string>
     <string name="reconnect_additional_data">Zusätzliche Daten erneut verbinden</string>
     <string name="reconnecting_additional_data">Verbindung für zusätzliche Daten wird hergestellt</string>
+    <string name="habbodex_verification_title">HabboDex-Überprüfung</string>
+    <string name="habbodex_verification_instructions">Schließe die Cloudflare-Überprüfung ab, um zusätzliche Daten wieder zu laden.</string>
+    <string name="habbodex_verification_retry">Erneut versuchen</string>
+    <string name="habbodex_verification_pending">HabboDex hat den Zugriff noch nicht bestätigt.</string>
     <string name="reconnect_wait">Versuche es gleich noch einmal.</string>
 </resources>

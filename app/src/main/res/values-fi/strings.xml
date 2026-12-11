@@ -28,6 +28,7 @@
     <string name="visual_item_info">Tuotteen tiedot</string>
     <string name="loading_item_info">Ladataan tietoja...</string>
     <string name="item_name">Asun nimi</string>
+    <string name="item_release_date">Julkaisupäivä</string>
     <string name="collection">Kokoelma</string>
     <string name="image">Kuva</string>
     <string name="disclaimer1">Tämä sovellus ei ole Sulake Corporation Oy:n tai sen tytäryhtiöiden kanssa sidoksissa eikä niiden hyväksymä, sponsoroima tai erityisesti hyväksymä.</string>
@@ -342,5 +343,9 @@
     <string name="additional_data_problem">Sovelluksella on tällä hetkellä vaikeuksia näyttää lisätietoja.</string>
     <string name="reconnect_additional_data">Yhdistä uudelleen lisätietoihin</string>
     <string name="reconnecting_additional_data">Yhdistetään uudelleen lisätietoihin</string>
+    <string name="habbodex_verification_title">HabboDex-vahvistus</string>
+    <string name="habbodex_verification_instructions">Viimeistele Cloudflare-vahvistus, jotta lisätiedot voidaan palauttaa.</string>
+    <string name="habbodex_verification_retry">Yritä uudelleen</string>
+    <string name="habbodex_verification_pending">HabboDex ei ole vielä vahvistanut käyttöoikeutta.</string>
     <string name="reconnect_wait">Yritä hetken kuluttua uudelleen.</string>
 </resources>

@@ -28,6 +28,7 @@
     <string name="visual_item_info">Öğe bilgileri</string>
     <string name="loading_item_info">Bilgiler yükleniyor...</string>
     <string name="item_name">Görünüm adı</string>
+    <string name="item_release_date">Çıkış tarihi</string>
     <string name="collection">Koleksiyon</string>
     <string name="image">Görsel</string>
     <string name="disclaimer1">Bu uygulama Sulake Corporation Oy veya bağlı kuruluşlarıyla ilişkili değildir; onlar tarafından onaylanmaz, desteklenmez veya özellikle onaylanmış değildir.</string>
@@ -342,5 +343,9 @@
     <string name="additional_data_problem">Uygulama şu anda ek verileri göstermekte zorlanıyor.</string>
     <string name="reconnect_additional_data">Ek verilere yeniden bağlan</string>
     <string name="reconnecting_additional_data">Ek verilere yeniden bağlanılıyor</string>
+    <string name="habbodex_verification_title">HabboDex doğrulaması</string>
+    <string name="habbodex_verification_instructions">Ek verileri geri getirmek için Cloudflare doğrulamasını tamamla.</string>
+    <string name="habbodex_verification_retry">Yeniden dene</string>
+    <string name="habbodex_verification_pending">HabboDex henüz erişimi onaylamadı.</string>
     <string name="reconnect_wait">Birazdan tekrar dene.</string>
 </resources>

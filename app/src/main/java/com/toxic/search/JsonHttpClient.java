@@ -39,6 +39,8 @@ final class JsonHttpClient {
             connection.setRequestProperty("Pragma", "no-cache");
             connection.setRequestProperty("User-Agent", "ToxicSearchTool/" + BuildConfig.VERSION_NAME + " Android");
             connection.setRequestProperty("X-Toxic-App", BuildConfig.VERSION_NAME);
+            ProfileTaskScope.trackConnection(connection);
+            checkInterrupted();
             int code = connection.getResponseCode();
             checkInterrupted();
             if (code < 200 || code >= 300) {
@@ -59,7 +61,10 @@ final class JsonHttpClient {
                 }
                 return output.toString("UTF-8");
             }
-        } finally { connection.disconnect(); }
+        } finally {
+            ProfileTaskScope.releaseConnection(connection);
+            connection.disconnect();
+        }
     }
 
     static long retryAfterMillis(String value, long now) {
@@ -78,6 +83,6 @@ final class JsonHttpClient {
     }
 
     private static void checkInterrupted() throws InterruptedIOException {
-        if (Thread.currentThread().isInterrupted()) throw new InterruptedIOException("Request cancelled");
+        if (ProfileTaskScope.isRequestCancelled()) throw new InterruptedIOException("Request cancelled");
     }
 }

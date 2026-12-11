@@ -1,14 +1,36 @@
 package com.toxic.search;
 
+import java.io.IOException;
+import java.util.Locale;
 import java.util.function.BooleanSupplier;
 import org.json.JSONObject;
 
 final class HabbodexAvailability {
     private static final String FURNI_CODE = "clothing_nftyummy";
-    private static final String FURNI_URL = ClothingDetails.API + FURNI_CODE;
+    static final String FURNI_URL = ClothingDetails.API + FURNI_CODE;
+
+    static boolean isChallenge(String mitigated, String page) {
+        if (mitigated != null && "challenge".equalsIgnoreCase(mitigated.trim())) return true;
+        String text = page == null ? "" : page.trim().toLowerCase(Locale.ROOT);
+        if (text.startsWith("{") || text.startsWith("[")) return false;
+        return text.contains("cf-chl-") || text.contains("/cdn-cgi/challenge-platform/")
+                || text.matches("(just a moment|um momento)(…|\\.{3})?")
+                || text.contains("<title>just a moment") || text.contains("<title>um momento")
+                || text.contains("checking your browser") || text.contains("verify you are human")
+                || text.contains("verifying you are human")
+                || text.contains("performing security verification")
+                || text.contains("executando verificação de segurança")
+                || text.contains("enable javascript and cookies to continue");
+    }
 
     interface Transport {
         Object get(String url) throws Exception;
+    }
+
+    static final class VerificationRequired extends IOException {
+        VerificationRequired() {
+            super("HabboDex verification required");
+        }
     }
 
     static long responseTimeoutMs(String url) {
@@ -22,6 +44,8 @@ final class HabbodexAvailability {
             if (item instanceof JSONObject && ClothingDetails.valid((JSONObject) item, FURNI_CODE)) return true;
         } catch (InterruptedException cancelled) {
             throw cancelled;
+        } catch (VerificationRequired challenge) {
+            return false;
         } catch (Exception unavailable) {
             AppDiagnostics.failure("availability_furni", unavailable);
         }

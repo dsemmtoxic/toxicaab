@@ -31,6 +31,34 @@ public class ClothingDetailsTest {
         assertEquals("Inuit Outfit",ClothingDetails.name(item,"com"));
         assertEquals("Natal 2020",ClothingDetails.collection(item,"br"));
     }
+    @Test public void catalogueIconUsesTheItemCodeAndRevision() throws Exception {
+        JSONObject item = data().put("code", "clothing_santaoutfit").put("revision", 61132);
+        assertEquals("https://images.habbo.com/dcr/hof_furni/61132/clothing_santaoutfit_icon.png",
+                ClothingDetails.catalogueIcon(item));
+        item.remove("revision");
+        assertEquals("", ClothingDetails.catalogueIcon(item));
+    }
+
+    @Test public void theCollectionIconUsesLineMetadataWhenPresent() throws Exception {
+        JSONObject item = data().put("iconCode", 18);
+        item.getJSONObject("line").put("icon", "277");
+        assertEquals("https://images.habbo.com/c_images/catalogue/icon_277.png",
+                ClothingDetails.collectionIcon(item));
+        item.getJSONObject("line").remove("icon");
+        assertEquals("https://images.habbo.com/c_images/catalogue/icon_18.png",
+                ClothingDetails.collectionIcon(item));
+        item.put("iconCode", "../277");
+        assertEquals("", ClothingDetails.collectionIcon(item));
+    }
+
+    @Test public void theReleaseDateUsesTheItemsCalendarDate() throws Exception {
+        JSONObject item = data().put("foundAt", "2022-07-02T21:12:07.467Z");
+        item.getJSONObject("line").put("foundAt", "2015-12-05T11:12:07.356Z");
+        assertEquals("2022-07-02", ClothingDetails.releaseDate(item));
+        item.remove("foundAt");
+        assertEquals("", ClothingDetails.releaseDate(item));
+    }
+
     @Test public void countsUseTheSelectedHotelAndKeepTrackedCountsSeparate() throws Exception {
         JSONObject item=data();
         assertEquals(1194,ClothingDetails.ownerCount(item,"br",false));

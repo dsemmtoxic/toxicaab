@@ -2,7 +2,13 @@ package com.toxic.search;
 
 import org.json.JSONObject;
 import org.junit.Test;
+import java.net.HttpURLConnection;
+import java.net.URL;
 import java.util.ArrayList;
+import java.util.concurrent.CountDownLatch;
+import java.util.concurrent.Future;
+import java.util.concurrent.Semaphore;
+import java.util.concurrent.TimeUnit;
 import static org.junit.Assert.*;
 
 public final class PresenceAndProfilesTest {
@@ -84,6 +90,60 @@ public final class PresenceAndProfilesTest {
         assertTrue(ProfileStateMerger.update(displayed, later));
         assertFalse(ProfileStateMerger.update(displayed, earlier));
         assertEquals("Latest", displayed.name);
+    }
+
+    @Test public void returningToTheSameProfileNeverMergesACancelledRequestsData() throws Exception {
+        ProfileResult displayed = new ProfileResult();
+        displayed.uniqueId = "hhbr-a";
+        displayed.searchToken = 3;
+        displayed.motto = "Current";
+
+        ProfileResult oldRequest = new ProfileResult();
+        oldRequest.uniqueId = displayed.uniqueId;
+        oldRequest.searchToken = 1;
+        oldRequest.motto = "Late data";
+        oldRequest.friendsPageVersion = 99;
+        oldRequest.friends.add(new JSONObject().put("name", "Old friend"));
+
+        assertFalse(ProfileStateMerger.update(displayed, ProfileSnapshots.forDisplay(oldRequest)));
+        assertFalse(ProfileStateMerger.updateFriendsPage(displayed, ProfileSnapshots.friendPage(oldRequest, false), false));
+        assertEquals("Current", displayed.motto);
+        assertTrue(displayed.friends.isEmpty());
+    }
+
+    @Test public void cancellingAProfileDisconnectsItsActiveHttpRequest() throws Exception {
+        ProfileTaskScope workers = new ProfileTaskScope(1);
+        CountDownLatch reading = new CountDownLatch(1);
+        CountDownLatch disconnected = new CountDownLatch(1);
+        Semaphore readFinished = new Semaphore(0);
+        HttpURLConnection connection = new HttpURLConnection(new URL("https://example.test/profile")) {
+            @Override public void connect() {}
+            @Override public boolean usingProxy() { return false; }
+            @Override public void disconnect() {
+                disconnected.countDown();
+                readFinished.release();
+            }
+        };
+        try {
+            Future<?> old = workers.submit(() -> {
+                ProfileTaskScope.trackConnection(connection);
+                try {
+                    reading.countDown();
+                    readFinished.acquireUninterruptibly();
+                } finally {
+                    ProfileTaskScope.releaseConnection(connection);
+                }
+                return null;
+            });
+            assertTrue(reading.await(2, TimeUnit.SECONDS));
+            workers.cancelPending();
+            assertTrue(old.isCancelled());
+            assertTrue(disconnected.await(2, TimeUnit.SECONDS));
+            assertEquals("Next profile", workers.submit(() -> "Next profile").get(2, TimeUnit.SECONDS));
+        } finally {
+            readFinished.release();
+            workers.shutdownNow();
+        }
     }
 
     @Test public void friendPageUpdatesLeaveOtherSectionsAndNewerPagesInPlace() throws Exception {

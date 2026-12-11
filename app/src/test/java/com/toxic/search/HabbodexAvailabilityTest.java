@@ -17,6 +17,22 @@ public class HabbodexAvailabilityTest {
     private static final String FURNI = "https://habbodex.com/api/v1/furnidex/furni/clothing_nftyummy";
     private static final String NICKNAME = "https://habbodex.com/api/v1/habboinfo/habbos?name=Habbo&includePreviousNames=true&hotel=br";
 
+    @Test public void challengeHeaderIdentifiesAnInterruptionEvenWithoutHtml() {
+        assertTrue(HabbodexAvailability.isChallenge(" Challenge ", ""));
+    }
+
+    @Test public void htmlMarkersIdentifyAChallengeWhenTheHeaderIsMissing() {
+        assertTrue(HabbodexAvailability.isChallenge("", "Um momento..."));
+        assertTrue(HabbodexAvailability.isChallenge("", "<h2>Executando verificação de segurança</h2>"));
+        assertTrue(HabbodexAvailability.isChallenge("", "<script src='/cdn-cgi/challenge-platform/test'></script>"));
+    }
+
+    @Test public void jsonWithChallengeWordsAndMaintenancePagesAreDifferentFromChallenges() {
+        assertFalse(HabbodexAvailability.isChallenge("", "{\"motto\":\"verify you are human\"}"));
+        assertFalse(HabbodexAvailability.isChallenge("", "<h1>Temporariamente em manutenção</h1>"));
+        assertFalse(HabbodexAvailability.isChallenge("unknown", ""));
+    }
+
     @Test public void theCatalogueResponseSkipsTheNicknameProbe() throws Exception {
         List<String> requests = new ArrayList<>();
         assertTrue(HabbodexAvailability.check(NICKNAME, url -> {
@@ -54,6 +70,13 @@ public class HabbodexAvailabilityTest {
             assertEquals(FURNI, url);
             throw new JsonHttpClient.HttpFailure(429);
         }, () -> false));
+    }
+
+    @Test public void aChallengeSuspendsTheNicknameFallback() throws Exception {
+        assertFalse(HabbodexAvailability.check(NICKNAME, url -> {
+            assertEquals(FURNI, url);
+            throw new HabbodexAvailability.VerificationRequired();
+        }, () -> true));
     }
 
     @Test(expected = InterruptedException.class)

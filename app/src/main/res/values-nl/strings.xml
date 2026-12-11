@@ -28,6 +28,7 @@
     <string name="visual_item_info">Iteminformatie</string>
     <string name="loading_item_info">Informatie laden...</string>
     <string name="item_name">Naam van de look</string>
+    <string name="item_release_date">Releasedatum</string>
     <string name="collection">Collectie</string>
     <string name="image">Afbeelding</string>
     <string name="disclaimer1">Deze applicatie is niet verbonden met, onderschreven door, gesponsord door of specifiek goedgekeurd door Sulake Corporation Oy of haar gelieerde ondernemingen.</string>
@@ -342,5 +343,9 @@
     <string name="additional_data_problem">De app heeft momenteel moeite om aanvullende gegevens te tonen.</string>
     <string name="reconnect_additional_data">Aanvullende gegevens opnieuw verbinden</string>
     <string name="reconnecting_additional_data">Opnieuw verbinden met aanvullende gegevens</string>
+    <string name="habbodex_verification_title">HabboDex-verificatie</string>
+    <string name="habbodex_verification_instructions">Voltooi de Cloudflare-controle om de extra gegevens te herstellen.</string>
+    <string name="habbodex_verification_retry">Opnieuw proberen</string>
+    <string name="habbodex_verification_pending">HabboDex moet de toegang nog bevestigen.</string>
     <string name="reconnect_wait">Probeer het zo opnieuw.</string>
 </resources>

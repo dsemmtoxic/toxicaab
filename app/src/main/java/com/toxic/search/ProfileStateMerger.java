@@ -3,7 +3,7 @@ package com.toxic.search;
 final class ProfileStateMerger {
     static boolean update(ProfileResult target, ProfileResult incoming) {
         if (target == incoming) return true;
-        if (incoming.snapshotVersion < target.snapshotVersion) return false;
+        if (incoming.searchToken != target.searchToken || incoming.snapshotVersion < target.snapshotVersion) return false;
         target.snapshotVersion = incoming.snapshotVersion;
         if (target.officialOnly != incoming.officialOnly) {
             target.friendsPageVersion = 0L;
@@ -97,6 +97,7 @@ final class ProfileStateMerger {
     }
 
     static boolean updateFriendsPage(ProfileResult target, ProfileResult incoming, boolean removed) {
+        if (incoming.searchToken != target.searchToken) return false;
         // A full profile update may have been queued before a page finished loading.
         if (removed) {
             if (incoming.removedFriendsPageVersion < target.removedFriendsPageVersion) return false;

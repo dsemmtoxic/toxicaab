@@ -15,6 +15,7 @@ final class ProfileSnapshots {
 
     static ProfileResult friendPage(ProfileResult src, boolean removed) {
         ProfileResult page = new ProfileResult();
+        page.searchToken = src.searchToken;
         ProfileStateMerger.updateFriendsPage(page, src, removed);
         if (removed) page.oldFriends = list(src.oldFriends);
         else page.friends = list(src.friends);
