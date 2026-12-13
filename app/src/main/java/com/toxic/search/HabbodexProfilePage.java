@@ -19,7 +19,7 @@ final class HabbodexProfilePage {
         REMOVED_FRIENDS("previous-friends", 30),
         DELETED_PHOTOS("deleted-photos", 8),
         PREVIOUS_ROOMS("previous-rooms", 9),
-        BADGES("badges", 100);
+        BADGES("badges", 24);
 
         final String endpoint;
         final int limit;
@@ -169,6 +169,7 @@ final class HabbodexProfilePage {
         if (endpointStart <= BASE_URL.length() + 1) return false;
         int queryStart = url.indexOf('?', endpointStart);
         String endpoint = url.substring(endpointStart + 1, queryStart < 0 ? url.length() : queryStart);
+        if ("previous-groups".equals(endpoint) || "owned-clothing".equals(endpoint) || "most-worn-clothing".equals(endpoint)) return true;
         for (Section section : Section.values()) if (endpoint.equals(section.endpoint)) return true;
         return false;
     }

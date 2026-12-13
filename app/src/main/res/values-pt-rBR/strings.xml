@@ -119,7 +119,6 @@
     <string name="hide_achievements">Ocultar conquistas</string>
     <string name="no_badges_found">Nenhum emblema encontrado.</string>
     <string name="obtained">Obtido</string>
-    <string name="achievements">Conquistas</string>
     <string name="total_owners">Possuem</string>
     <string name="suggestions">Sugestões</string>
     <string name="loading_suggestions">Carregando sugestões...</string>
@@ -296,6 +295,8 @@
     <string name="item_price">Preço</string>
     <string name="currency_credits">créditos</string>
     <string name="currency_diamonds">diamantes</string>
+    <string name="currency_silver">Prata</string>
+    <string name="currency_emerald">Esmeraldas</string>
     <string name="currency_duckets">duckets</string>
     <string name="item_tradeable">Negociável</string>
     <string name="item_limited">Edição limitada</string>

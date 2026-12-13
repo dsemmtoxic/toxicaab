@@ -32,6 +32,41 @@ final class GroupMetadata {
         return MEMBER;
     }
 
+    static void orderMembers(java.util.List<JSONObject> members, JSONObject group, String profileId,
+                             java.util.function.Function<String,java.util.Date> parse) throws org.json.JSONException {
+        String id = first(group,"ownerUniqueId","ownerId","ownerHabboId");
+        JSONObject owner = group.optJSONObject("owner");
+        if (id.isEmpty()) id = first(owner,"uniqueId","id","habboId");
+        String name = first(group,"ownerName");
+        if (name.isEmpty()) name = first(owner,"name","username");
+        if (id.isEmpty() && role(group)==OWNER && profileId!=null) id=profileId;
+        java.util.Map<JSONObject,java.util.Date> dates=new java.util.IdentityHashMap<>();
+        boolean complete=true;
+        for(JSONObject person:members){
+            String uid=first(person,"uniqueId","id","habboId");
+            String label=first(person,"name","username","habboName");
+            boolean matches=!id.isEmpty() ? id.equalsIgnoreCase(uid)
+                    : !name.isEmpty() && name.equalsIgnoreCase(label);
+            if(matches || anyTrue(person,"isOwner","isGroupOwner","owner")
+                    || "OWNER".equalsIgnoreCase(first(person,"role","memberRole"))){
+                person.put(OWNER_MARKER,true);
+            }
+            if(role(person)==OWNER)continue;
+            // Top-level memberSince refers to the Habbo account.
+            String joined=first(person,"joinedAt","groupJoinedAt","joinedGroupAt","joinDate","membershipSince","groupMemberSince");
+            if(joined.isEmpty())joined=first(person.optJSONObject("membership"),"joinedAt","memberSince","createdAt");
+            java.util.Date date=joined.isEmpty()?null:parse.apply(joined);
+            if(date==null)complete=false;
+            else dates.put(person,date);
+        }
+        final boolean chronological=complete;
+        members.sort((a,b)->{
+            int rank=Integer.compare(role(b),role(a));
+            if(rank!=0 || role(a)==OWNER)return rank;
+            return chronological?dates.get(a).compareTo(dates.get(b)):0;
+        });
+    }
+
     static boolean anyTrue(JSONObject object, String... keys) {
         if (object == null) return false;
         for (String key : keys) {

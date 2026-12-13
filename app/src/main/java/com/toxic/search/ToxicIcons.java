@@ -65,9 +65,15 @@ final class ToxicIcons extends Drawable {
                 canvas.drawPath(member, paint);
                 break;
             case "shield":
-                paint.setStyle(Paint.Style.FILL);
-                path(canvas, 12, 3, 20, 6, 20, 12, 18, 17, 12, 21, 6, 17, 4, 12, 4, 6, 12, 3);
-                paint.setStyle(Paint.Style.STROKE);
+                Path shield = new Path();
+                shield.moveTo(12, 2.5f);
+                shield.quadTo(16, 5, 20, 5.5f);
+                shield.cubicTo(20, 14, 19, 17.5f, 12, 21.5f);
+                shield.cubicTo(5, 17.5f, 4, 14, 4, 5.5f);
+                shield.quadTo(8, 5, 12, 2.5f);
+                shield.close();
+                canvas.drawPath(shield, paint);
+                path(canvas, 8.5f, 11.5f, 11, 14, 15.8f, 9);
                 break;
             case "crown":
                 path(canvas, 3, 7, 8, 11, 12, 5, 16, 11, 21, 7, 18.5f, 17, 5.5f, 17, 3, 7);
@@ -135,6 +141,9 @@ final class ToxicIcons extends Drawable {
                 canvas.drawPath(moon, paint); break;
             case "check":
                 path(canvas, 5, 12, 10, 17, 19, 7); break;
+            case "news_bell":
+                drawNewsBell(canvas);
+                break;
             case "bell":
                 canvas.drawArc(new RectF(6, 4, 18, 16), 180, 180, false, paint);
                 path(canvas, 6, 10, 6, 15, 4, 18, 20, 18, 18, 15, 18, 10);
@@ -159,6 +168,45 @@ final class ToxicIcons extends Drawable {
                 line(canvas, 12, 10, 12, 16); canvas.drawCircle(12, 7, .5f, paint);
         }
         canvas.restoreToCount(save);
+    }
+
+    private static final class NewsPaths {
+        static final Path edge = new Path();
+        static final Path bell = new Path();
+        static {
+            // Ten rounded waves, with one crest centered at the top.
+            for(int i=0;i<160;i++){
+                double t=i*Math.PI/80;
+                double radius=10.16+.58*Math.cos(10*t);
+                float x=12+(float)(radius*Math.sin(t)), y=12-(float)(radius*Math.cos(t));
+                if(i==0)edge.moveTo(x,y);else edge.lineTo(x,y);
+            }
+            edge.close();
+            bell.moveTo(12,6.55f);
+            bell.cubicTo(9.6f,6.55f,8.25f,8.3f,8.25f,10.65f);
+            bell.cubicTo(8.25f,13.1f,7.05f,13.45f,7.05f,14.35f);
+            bell.quadTo(7.05f,15.1f,8.15f,15.1f);
+            bell.lineTo(15.85f,15.1f);
+            bell.quadTo(16.95f,15.1f,16.95f,14.35f);
+            bell.cubicTo(16.95f,13.45f,15.75f,13.1f,15.75f,10.65f);
+            bell.cubicTo(15.75f,8.3f,14.4f,6.55f,12,6.55f);
+            bell.close();
+        }
+    }
+
+    private void drawNewsBell(Canvas canvas) {
+        int alpha=paint.getAlpha();
+        paint.setStyle(Paint.Style.FILL);
+        paint.setAlpha(alpha/6);
+        canvas.drawPath(NewsPaths.edge,paint);
+        paint.setAlpha(alpha);
+        paint.setStyle(Paint.Style.STROKE);
+        paint.setStrokeWidth(1.35f);
+        canvas.drawPath(NewsPaths.edge,paint);
+        paint.setStrokeWidth(1.65f);
+        canvas.drawPath(NewsPaths.bell,paint);
+        canvas.drawLine(12,5.7f,12,6.4f,paint);
+        canvas.drawArc(10.55f,15.8f,13.45f,18.05f,20,140,false,paint);
     }
 
     private void line(Canvas canvas, float x1, float y1, float x2, float y2) {

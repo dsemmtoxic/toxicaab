@@ -1,6 +1,7 @@
 package com.toxic.search;
 
 import org.json.JSONObject;
+import org.json.JSONArray;
 import org.junit.Test;
 import static org.junit.Assert.*;
 
@@ -24,7 +25,8 @@ public class ProfileResumeSnapshotTest {
 
         assertTrue(restored.profile.historyRequested);
         assertEquals("Antiga", restored.profile.previousMottos.get(0).getString("motto"));
-        assertEquals(1, restored.profile.oldFriends.size());
+        assertTrue(restored.profile.oldFriends.isEmpty());
+        assertTrue(restored.profile.refreshRestoredFriends);
         assertTrue(restored.profile.photosRemotePaged);
         assertTrue(restored.profile.photosHasMore);
         assertFalse(restored.profile.photosLoading);
@@ -48,9 +50,27 @@ public class ProfileResumeSnapshotTest {
         assertTrue(restored.profile.officialFallback.officialOnly);
         assertFalse(restored.profile.officialOnly);
         assertFalse(restored.profile.historyRequested);
-        assertEquals(1, restored.profile.friends.size());
-        restored.profile.friends.clear();
-        assertEquals(1, restored.profile.officialFallback.friends.size());
+        assertTrue(restored.profile.friends.isEmpty());
+        assertTrue(restored.profile.officialFallback.friends.isEmpty());
+        assertFalse(restored.profile.officialFallback.officialProfileAttempted);
+    }
+
+    @Test public void legacySnapshotsDoNotRestoreFriendshipOrPresenceFromDisk() throws Exception {
+        ProfileUiState state = savedState();
+        JSONObject saved = ProfileResumeSnapshot.encode(state.snapshotKey, profile(state), null, true, null);
+        JSONArray prior = new JSONArray().put(new JSONObject().put("name", "Nome").put("online", true));
+        saved.getJSONObject("profile").put("friends", prior).put("oldFriends", prior)
+                .put("removedFriendsHasMore", true).put("removedFriendsDataAvailable", true)
+                .put("officialProfile", new JSONObject().put("friends", prior).put("rooms", new JSONArray()))
+                .put("dexProfile", new JSONObject().put("data", new JSONObject().put("previous-friends", prior)));
+        ProfileResult restored = ProfileResumeSnapshot.decode(saved, state).profile;
+        assertTrue(restored.friends.isEmpty());
+        assertTrue(restored.oldFriends.isEmpty());
+        assertFalse(restored.removedFriendsHasMore);
+        assertFalse(restored.removedFriendsDataAvailable);
+        assertFalse(restored.officialProfile.has("friends"));
+        assertTrue(restored.officialProfile.has("rooms"));
+        assertFalse(restored.dexProfile.getJSONObject("data").has("previous-friends"));
     }
 
     @Test public void ignoresSnapshotFromAnotherOpenProfileOrSavedInstance() throws Exception {

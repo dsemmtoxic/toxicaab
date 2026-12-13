@@ -24,11 +24,11 @@ public class HabbodexProfilePageTest {
     }
 
     @Test public void badgeFiltersComposeWithPaginationAndAchievements() {
-        assertEquals(BASE + "/badges?page=1&limit=100&hideAchievements=true&sort=latest",
+        assertEquals(BASE + "/badges?page=1&limit=24&hideAchievements=true&sort=latest",
                 url(Section.BADGES, "", false, Rarity.ANY, Sort.LATEST));
-        assertEquals(BASE + "/badges?page=2&limit=100&hideAchievements=false&rarity=common&search=UL&sort=rarityDesc",
+        assertEquals(BASE + "/badges?page=2&limit=24&hideAchievements=false&rarity=common&search=UL&sort=rarityDesc",
                 HabbodexProfilePage.url(USER, Section.BADGES, 2, "UL", false, false, Rarity.COMMON, Sort.RAREST));
-        assertEquals(BASE + "/badges?page=1&limit=100&hideAchievements=true&sort=rarityAsc",
+        assertEquals(BASE + "/badges?page=1&limit=24&hideAchievements=true&sort=rarityAsc",
                 url(Section.BADGES, "", false, Rarity.ANY, Sort.MOST_COMMON));
         assertArrayEquals(new String[]{"", "gold", "ruby", "purple", "blue", "green", "orange", "common"},
                 java.util.Arrays.stream(Rarity.values()).map(rarity -> rarity.value).toArray(String[]::new));

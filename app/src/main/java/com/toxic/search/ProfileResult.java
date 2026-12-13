@@ -6,6 +6,7 @@ import java.util.*;
 final class ProfileResult {
     boolean officialOnly;
     volatile boolean historyRequested;
+    boolean refreshRestoredFriends;
     ProfileResult officialFallback;
     boolean friendsLoadFailed, removedFriendsLoadFailed, badgesLoadFailed;
     int searchToken = 0;

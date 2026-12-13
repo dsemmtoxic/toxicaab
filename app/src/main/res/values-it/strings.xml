@@ -119,7 +119,6 @@
     <string name="hide_achievements">Nascondi risultati</string>
     <string name="no_badges_found">Nessun badge trovato.</string>
     <string name="obtained">Ottenuto</string>
-    <string name="achievements">Risultati</string>
     <string name="total_owners">Proprietari</string>
     <string name="suggestions">Suggerimenti</string>
     <string name="loading_suggestions">Caricamento suggerimenti...</string>
@@ -296,6 +295,8 @@
     <string name="item_price">Prezzo</string>
     <string name="currency_credits">crediti</string>
     <string name="currency_diamonds">diamanti</string>
+    <string name="currency_silver">Argento</string>
+    <string name="currency_emerald">Smeraldi</string>
     <string name="currency_duckets">duckets</string>
     <string name="item_tradeable">Scambiabile</string>
     <string name="item_limited">Edizione limitata</string>

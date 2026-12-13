@@ -40,7 +40,7 @@ final class ProfileSectionsView {
         this.root = root;
         this.motion = motion;
         root.removeAllViews();
-        for (String key : new String[]{"header", "selected", "names", "mottos", "styles", "photos",
+        for (String key : new String[]{"header", "selected", "names", "mottos", "styles", "extras", "photos",
                 "stats", "friends", "rooms", "groups", "badges"}) {
             slots.put(key, new Slot(root, key));
         }

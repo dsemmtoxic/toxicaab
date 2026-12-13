@@ -119,7 +119,6 @@
     <string name="hide_achievements">Prestaties verbergen</string>
     <string name="no_badges_found">Geen badges gevonden.</string>
     <string name="obtained">Verkregen</string>
-    <string name="achievements">Prestaties</string>
     <string name="total_owners">Eigenaren</string>
     <string name="suggestions">Suggesties</string>
     <string name="loading_suggestions">Suggesties laden...</string>
@@ -296,6 +295,8 @@
     <string name="item_price">Prijs</string>
     <string name="currency_credits">credits</string>
     <string name="currency_diamonds">diamanten</string>
+    <string name="currency_silver">Zilver</string>
+    <string name="currency_emerald">Smaragden</string>
     <string name="currency_duckets">duckets</string>
     <string name="item_tradeable">Verhandelbaar</string>
     <string name="item_limited">Beperkte editie</string>

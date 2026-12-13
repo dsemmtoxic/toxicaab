@@ -119,7 +119,6 @@
     <string name="hide_achievements">Başarıları gizle</string>
     <string name="no_badges_found">Rozet bulunamadı.</string>
     <string name="obtained">Alındı</string>
-    <string name="achievements">Başarılar</string>
     <string name="total_owners">Sahip olanlar</string>
     <string name="suggestions">Öneriler</string>
     <string name="loading_suggestions">Öneriler yükleniyor...</string>
@@ -296,6 +295,8 @@
     <string name="item_price">Fiyat</string>
     <string name="currency_credits">kredi</string>
     <string name="currency_diamonds">elmas</string>
+    <string name="currency_silver">Gümüş</string>
+    <string name="currency_emerald">Zümrüt</string>
     <string name="currency_duckets">ducket</string>
     <string name="item_tradeable">Takas edilebilir</string>
     <string name="item_limited">Sınırlı sürüm</string>

@@ -83,7 +83,7 @@ final class PresenceRepository {
         if (payload instanceof JSONArray) return (JSONArray) payload;
         if (!(payload instanceof JSONObject) || depth > 3) return null;
         JSONObject object = (JSONObject) payload;
-        for (String key : new String[]{"friends", "data", "items", "results"}) {
+        for (String key : new String[]{"friends", "data", "items", "result", "results"}) {
             JSONArray result = friendsArray(object.opt(key), depth + 1);
             if (result != null) return result;
         }
@@ -91,10 +91,12 @@ final class PresenceRepository {
     }
 
     static final class FriendsSnapshot {
+        final boolean available;
         private final HashMap<String, FriendState> byId = new HashMap<>();
         private final HashMap<String, FriendState> byName = new HashMap<>();
 
         FriendsSnapshot(JSONArray records) {
+            available = records != null;
             if (records == null) return;
             for (int i = 0; i < records.length(); i++) {
                 JSONObject record = records.optJSONObject(i);

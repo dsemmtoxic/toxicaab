@@ -119,7 +119,6 @@
     <string name="hide_achievements">Piilota saavutukset</string>
     <string name="no_badges_found">Merkkejä ei löytynyt.</string>
     <string name="obtained">Saatu</string>
-    <string name="achievements">Saavutukset</string>
     <string name="total_owners">Omistajat</string>
     <string name="suggestions">Ehdotukset</string>
     <string name="loading_suggestions">Ladataan ehdotuksia...</string>
@@ -296,6 +295,8 @@
     <string name="item_price">Hinta</string>
     <string name="currency_credits">kolikkoa</string>
     <string name="currency_diamonds">timanttia</string>
+    <string name="currency_silver">Hopea</string>
+    <string name="currency_emerald">Smaragdit</string>
     <string name="currency_duckets">ducketsia</string>
     <string name="item_tradeable">Vaihdettava</string>
     <string name="item_limited">Rajoitettu erä</string>

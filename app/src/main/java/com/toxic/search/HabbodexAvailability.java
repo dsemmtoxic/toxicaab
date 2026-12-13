@@ -9,6 +9,12 @@ final class HabbodexAvailability {
     private static final String FURNI_CODE = "clothing_nftyummy";
     static final String FURNI_URL = ClothingDetails.API + FURNI_CODE;
 
+    static boolean isBootItem(String url,String body) {
+        if(!FURNI_URL.equals(url) || body==null || !body.trim().startsWith("{")) return false;
+        try { return ClothingDetails.valid(new JSONObject(body),FURNI_CODE); }
+        catch(org.json.JSONException invalid){ return false; }
+    }
+
     static boolean isChallenge(String mitigated, String page) {
         if (mitigated != null && "challenge".equalsIgnoreCase(mitigated.trim())) return true;
         String text = page == null ? "" : page.trim().toLowerCase(Locale.ROOT);

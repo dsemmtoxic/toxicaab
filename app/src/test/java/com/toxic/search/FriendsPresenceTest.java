@@ -4,6 +4,7 @@ import org.json.JSONArray;
 import org.json.JSONObject;
 import org.junit.Test;
 import java.io.IOException;
+import java.util.ArrayList;
 import java.util.concurrent.atomic.AtomicInteger;
 import static org.junit.Assert.*;
 
@@ -91,6 +92,22 @@ public final class FriendsPresenceTest {
             assertEquals(PresenceRepository.State.UNKNOWN,
                     repository.fetchFriends("br", "hhbr-owner").stateFor("hhbr-private", "PrivateFriend"));
         }
+    }
+
+    @Test public void filterUsesLivePresenceAcrossNamesAndIgnoresAnOldOnlineValue() throws Exception {
+        JSONObject oldOnline = new JSONObject(PRIVATE_FRIEND);
+        JSONObject oldOffline = new JSONObject().put("uniqueId", "hhbr-second")
+                .put("name", "SecondFriend").put("online", false);
+        ArrayList<JSONObject> records = new ArrayList<>();
+        records.add(oldOnline);
+        records.add(oldOffline);
+        PresenceRepository.FriendsSnapshot fresh = new PresenceRepository.FriendsSnapshot(new JSONArray()
+                .put(new JSONObject(PRIVATE_FRIEND).put("online", false))
+                .put(new JSONObject(oldOffline.toString()).put("name", "NewName").put("online", true)));
+        assertEquals(1, OfficialProfileFilters.friends(records, "friend", true, fresh).size());
+        assertSame(oldOffline, OfficialProfileFilters.friends(records, "friend", true, fresh).get(0));
+        assertTrue(OfficialProfileFilters.friends(records, "", true,
+                new PresenceRepository.FriendsSnapshot(null)).isEmpty());
     }
 
     @Test public void individualProfileLookupStillValidatesTheIdentity() {

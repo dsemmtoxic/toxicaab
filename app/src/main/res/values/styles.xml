@@ -1,5 +1,6 @@
 <resources>
     <style name="AppTheme" parent="android:style/Theme.Material.Light.NoActionBar">
+        <item name="android:editTextStyle">@style/ToxicInput</item>
         <item name="android:windowNoTitle">true</item>
         <item name="android:fontFamily">sans-serif</item>
         <item name="android:colorAccent">@color/toxic_purple</item>
@@ -14,4 +15,7 @@
         <item name="android:windowBackground">@drawable/toxic_starting_window</item>
     </style>
     <style name="MainActivityTheme" parent="MainActivityThemeBase" />
+    <style name="ToxicInput" parent="@android:style/Widget.Material.Light.EditText">
+        <item name="android:textCursorDrawable">@null</item>
+    </style>
 </resources>

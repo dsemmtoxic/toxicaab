@@ -1,0 +1,13 @@
+<resources>
+    <string name="news_title">Favori güncellemeleri</string>
+    <string name="news_empty">Değişiklik yok.</string>
+    <string name="news_motto">Motto</string>
+    <string name="news_look">Görünüm</string>
+    <string name="search_mottos">Motto ara</string>
+    <string name="no_matches">Sonuç yok</string>
+    <string name="worn">En çok giyilenler</string>
+    <string name="closet">Oyuncu gardırobu</string>
+    <string name="past_groups">Eski gruplar</string>
+    <string name="try_piece">Dene</string>
+    <string name="group_people">Üyeler</string>
+</resources>

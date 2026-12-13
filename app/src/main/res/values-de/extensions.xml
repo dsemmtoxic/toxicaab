@@ -1,0 +1,13 @@
+<resources>
+    <string name="news_title">Favoriten-Updates</string>
+    <string name="news_empty">Keine Änderungen.</string>
+    <string name="news_motto">Motto</string>
+    <string name="news_look">Look</string>
+    <string name="search_mottos">Mottos suchen</string>
+    <string name="no_matches">Keine Treffer</string>
+    <string name="worn">Meistgetragene Kleidung</string>
+    <string name="closet">Kleiderschrank</string>
+    <string name="past_groups">Frühere Gruppen</string>
+    <string name="try_piece">Anprobieren</string>
+    <string name="group_people">Mitglieder</string>
+</resources>

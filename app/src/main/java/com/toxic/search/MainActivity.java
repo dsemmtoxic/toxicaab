@@ -61,6 +61,8 @@ import java.util.concurrent.atomic.AtomicInteger;
 public class MainActivity extends Activity {
     private static final String PROFILE_API = "https://atoxic.com.br/api.php";
     private static final String HABBODEX_BASE = HabbodexProfilePage.BASE_URL;
+    private static final int FRIENDS_REQUEST_LIMIT = HabbodexProfilePage.Section.FRIENDS.limit;
+    private static final int BADGE_ARCHIVE_REQUEST_LIMIT = 100;
     private static final String HABBODEX_ROOMINFO_API = "https://habbodex.com/api/v1/roominfo";
     private static final String HABBODEX_FURNIDEX_API = "https://habbodex.com/api/v1/furnidex/furni/from-figure-string";
     private final ConcurrentHashMap<String, JSONObject> clothingDetailsCache = new ConcurrentHashMap<>();
@@ -240,9 +242,20 @@ public class MainActivity extends Activity {
     private boolean habbodexVerificationPageReady;
     private boolean habbodexSilentAttempted;
     private boolean habbodexSilentVerification;
+    private final VerificationPrompt verificationPrompt = new VerificationPrompt();
     private final Runnable habbodexSilentTimeout = () -> {
-        if (!habbodexVerificationPageReady) finishSilentHabbodexVerification();
+        if (!habbodexSilentVerification || habbodexVerificationPageReady || !this.appInForeground) return;
+        verificationPrompt.timeout();
+        finishSilentHabbodexVerification();
     };
+
+    private void armVerificationTimeout() {
+        uiHandler.removeCallbacks(habbodexSilentTimeout);
+        if (appInForeground && habbodexSilentVerification && !habbodexVerificationPageReady)
+            uiHandler.postDelayed(habbodexSilentTimeout, VerificationPrompt.WAIT_MS);
+    }
+    // One-use proof for the probe waiting on this exact navigation.
+    private SettableFuture<Boolean> validatedBootSession;
     private final Object habbodexWebSessionLock = new Object();
     private volatile SettableFuture<Boolean> habbodexWebSessionFuture = new SettableFuture<>();
     private boolean habbodexWebNavigationFailed;
@@ -250,7 +263,6 @@ public class MainActivity extends Activity {
     private final String habbodexWebBridgeToken = UUID.randomUUID().toString();
     private final AtomicInteger habbodexWebRequestSeq = new AtomicInteger(0);
     private static final long HABBODEX_WEB_BOOT_TIMEOUT_MS = 12_000L;
-    private static final long HABBODEX_SILENT_VERIFICATION_TIMEOUT_MS = 15_000L;
     private static final long HABBODEX_FEED_TIMEOUT_MS = 4_000L;
     private static final long HABBODEX_MINI_PROFILE_TIMEOUT_MS = 4_500L;
     private static final long HABBODEX_MINI_PROFILE_HISTORY_TIMEOUT_MS = 6_000L;
@@ -496,18 +508,14 @@ public class MainActivity extends Activity {
     private LogoLoadingView openingSplash;
     private boolean openingReleasing;
     private final Runnable openingTimeout = this::reachOpeningDeadline;
-    private JSONObject visualFigureDataCache = null;
-    private long visualFigureDataLoadedAt = 0L;
-    private static final String VISUAL_FIGUREDATA_URL = "https://atoxic.com.br/tools/converter_figuredata.php?json=1";
+    private final Map<JSONObject,Runnable> memberBanListeners=new java.util.IdentityHashMap<>();
+    private final ProfileTaskScope memberChecks=new ProfileTaskScope(2);
+    private final ProfileTaskScope wardrobeRequests = new ProfileTaskScope(2);
+    private WardrobeCategoryCache wardrobeCache;
+    private Future<?> wardrobeUpdate;
+    private long nextWardrobeUpdate;
     private static final String VISUAL_FIGUREDATA_CACHE_URL = "https://atoxic.com.br/cache/figuredata-ui.json";
     private static final String VISUAL_FIGUREDATA_DISK_CACHE_FILE = "visual_figuredata_cache.json";
-    private static final long VISUAL_FIGUREDATA_CACHE_TTL_MS = 24L * 60L * 60L * 1000L;
-    private static final String[] VISUAL_PRELOAD_TYPES = new String[] {
-            "hd", "hr", "ha", "he", "ea", "fa",
-            "ch", "ca", "cc", "cp",
-            "lg", "sh", "wa",
-            "pt", "mc"
-    };
     private static final String DEFAULT_VISUAL_FIGURE_MALE = "hd-180-22-0";
     private static final String DEFAULT_VISUAL_FIGURE_FEMALE = "hd-600-1-0";
     private static final String DEFAULT_VISUAL_FIGURE = DEFAULT_VISUAL_FIGURE_MALE;
@@ -578,10 +586,6 @@ public class MainActivity extends Activity {
     private String loadingProfileUniqueIdHint = "";
     private String loadingProfileHotelHint = "";
     private ImageView loadingProfileAvatarImage = null;
-    private final Map<String, View> visualItemViewsSessionCache = new HashMap<>();
-    private final Map<String, Integer> visualItemRenderLimits = new HashMap<>();
-    private final Set<String> visualCategoryLoading = Collections.synchronizedSet(new HashSet<>());
-
     private enum AccessGateReason {
         NONE,
         OFFLINE
@@ -623,6 +627,7 @@ public class MainActivity extends Activity {
     @Override public void onCreate(Bundle b) {
         requestWindowFeature(Window.FEATURE_NO_TITLE);
         super.onCreate(b);
+        wardrobeCache = new WardrobeCategoryCache(getCacheDir(), isLowMemoryVisualDevice() ? 3 : 6);
         reconnectNoticeShown = b != null && b.getBoolean(STATE_RECONNECT_NOTICE_SHOWN);
         pendingProfileRestore = ProfileUiState.read(b);
         try {
@@ -688,6 +693,8 @@ public class MainActivity extends Activity {
         if (activityDestroyed || isFinishing() || startupComplete) return;
         buildUi();
         startupComplete = true;
+        // Begin before restoring a profile or starting billing and supporter work.
+        if(appInForeground)checkHabbodexAvailability();
         if (restoring && pendingProfileRestore != null && FavoriteNotifications.profileFromIntent(getIntent()) == null) {
             restoreProfileScreen(snapshot);
         }
@@ -1519,7 +1526,9 @@ public class MainActivity extends Activity {
     }
 
     private void resumeMainActivity() {
+        armVerificationTimeout();
         friendPresence.resume();
+        if (profileCollections != null) profileCollections.refreshOnlineFriendsAfterPause();
         if (!accessProbeRunning) requestAccessGateCheck();
         checkHabbodexAvailability();
         updateReconnectButton();
@@ -1548,6 +1557,7 @@ public class MainActivity extends Activity {
 
     @Override protected void onPause() {
         appInForeground = false;
+        uiHandler.removeCallbacks(habbodexSilentTimeout);
         uiHandler.removeCallbacks(habbodexRetry);
         cancelHabbodexProbe();
         dismissReconnectNotice();
@@ -1660,11 +1670,11 @@ public class MainActivity extends Activity {
             activeProfileSource = source;
             currentLoadedNick = normalizeNickKey(state.id.isEmpty() ? state.name : state.id);
             setSearchTextProgrammatically(state.name);
-            renderProfile(copyProfileForDisplay(source), snapshot.collections, false);
-            if (!source.officialFallback.officialProfileAttempted || !source.officialFallback.officialPhotosAttempted
+            if (source.refreshRestoredFriends || !source.officialFallback.officialPhotosAttempted
                     || (habbodexAvailable && !source.historyRequested)) {
                 startProgressiveProfileLoading(source, source.searchToken, 0L);
             }
+            renderProfile(copyProfileForDisplay(source), snapshot.collections, false);
             return;
         }
         restoringProfile = true;
@@ -1684,6 +1694,7 @@ public class MainActivity extends Activity {
             pendingProfileRestore = null;
             return;
         }
+        if (state.removed && !profile.officialOnly && profile.removedFriendsLoading) return;
         int friendCount = state.removed ? profile.oldFriends.size() : profile.friends.size();
         boolean moreFriends = state.removed ? profile.removedFriendsHasMore : profile.friendsHasMore;
         if (state.friendsPage > Math.max(1, (friendCount + 9) / 10) && moreFriends && restoredPageLoads < 20) {
@@ -1770,6 +1781,8 @@ public class MainActivity extends Activity {
         habbodexProbeExecutor.shutdownNow();
         profileRequestsExecutor.shutdownNow();
         profileSectionsExecutor.shutdownNow();
+        memberChecks.shutdownNow();
+        wardrobeRequests.shutdownNow();
         suggestionRequestsExecutor.shutdownNow();
         executor.shutdownNow();
         destroyHabbodexWebTransport();
@@ -2164,7 +2177,7 @@ public class MainActivity extends Activity {
         root.addView(header, lp(-1, -2, 0, 0, 0, compactUi ? 16 : 24));
 
         // Keep the existing suggestion input and submit path; only their host changes.
-        searchInput = new EditText(this);
+        searchInput = themedField();
         searchInput.setSingleLine(true);
         searchInput.setInputType(android.text.InputType.TYPE_CLASS_TEXT | android.text.InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         searchInput.setImeOptions(android.view.inputmethod.EditorInfo.IME_ACTION_SEARCH);
@@ -2355,7 +2368,7 @@ public class MainActivity extends Activity {
         reconnectButton.setEnabled(debugHabbodexEnabled);
         reconnectButton.setContentDescription(t(checking
                 ? R.string.reconnecting_additional_data
-                : habbodexChallengeUrl != null ? R.string.habbodex_verification_title : R.string.reconnect_additional_data));
+                : habbodexChallengeUrl != null && verificationPrompt.manualAvailable() ? R.string.habbodex_verification_title : R.string.reconnect_additional_data));
         if (show && checking && appInForeground && animationsEnabled()) {
             if (reconnectAnimator == null) {
                 reconnectAnimator = ObjectAnimator.ofFloat(reconnectIcon, View.ROTATION, 0f, 360f);
@@ -2387,6 +2400,7 @@ public class MainActivity extends Activity {
 
     private ProgressBar loadingSpinner(int style) {
         ProgressBar spinner = new ProgressBar(this, null, style);
+        spinner.setIndeterminateTintList(ColorStateList.valueOf(accentTextColor()));
         loadingIndicators.put(spinner, style);
         if (!animationsEnabled()) spinner.setIndeterminateDrawable(getDrawable(R.drawable.static_loading_indicator));
         return spinner;
@@ -2401,6 +2415,7 @@ public class MainActivity extends Activity {
                     ? new ProgressBar(this, null, indicator.getValue()).getIndeterminateDrawable()
                     : getDrawable(R.drawable.static_loading_indicator);
             spinner.setIndeterminateDrawable(foreground);
+            spinner.setIndeterminateTintList(ColorStateList.valueOf(accentTextColor()));
         }
     }
 
@@ -2981,7 +2996,7 @@ public class MainActivity extends Activity {
         body.setLineSpacing(dp(2), 1f);
         wrap.addView(body, lp(-1, -2, 0, 0, 0, 12));
 
-        EditText nickInput = new EditText(this);
+        EditText nickInput = themedField();
         String initialNick = activeRenderedProfile != null && activeRenderedProfile.name != null
                 ? activeRenderedProfile.name
                 : supporterProfileNick;
@@ -4283,7 +4298,7 @@ public class MainActivity extends Activity {
             }
         });
         if (leadPhoto) request.into(image);
-        else loadImageNearViewport(image, mainScroll, () -> request.into(image));
+        else loadNearViewport(image, mainScroll, () -> request.into(image));
 
         TextView date = text(getPhotoDateTime(photo), 13, themeMutedColor(), false);
         date.setIncludeFontPadding(true);
@@ -4304,7 +4319,7 @@ public class MainActivity extends Activity {
             authorRow.addView(head, lp(dp(32), dp(32), 0, 0, 6, 0));
             Runnable loadHead = () -> loadHeadImageForKnownProfile(head, figure, authorId, author, hotel);
             if (leadPhoto) loadHead.run();
-            else loadImageNearViewport(head, mainScroll, loadHead);
+            else loadNearViewport(head, mainScroll, loadHead);
             TextView nick = habboText(author, 15, true);
             nick.setTextColor(primaryTextColor());
             nick.setIncludeFontPadding(true);
@@ -4790,12 +4805,15 @@ public class MainActivity extends Activity {
         final boolean publicProfile = mayLoadOfficialProfileSections(r);
         final ProfileResult official;
         final boolean history;
+        final boolean refreshFriends;
         final boolean checkAvailability;
         synchronized (r) {
             if (r.officialFallback == null) r.officialFallback = createOfficialFallback(r);
             official = r.officialFallback;
             checkAvailability = !habbodexAvailable;
             history = !checkAvailability && !r.historyRequested;
+            refreshFriends = !checkAvailability && r.refreshRestoredFriends;
+            if (history || refreshFriends) r.refreshRestoredFriends = false;
             if (history) {
                 r.historyRequested = true;
                 if (r.badgesWithAchievements.isEmpty()) r.badgesPagedMode = true;
@@ -4819,6 +4837,7 @@ public class MainActivity extends Activity {
                     }
                     if (payload != null) applyOfficialProfileData(r, payload);
                     reconcileProfileSources(r);
+                    if (hasNamedListDeep(r.officialProfile, "friends")) r.friendsLoadFailed = false;
                     enrichSelectedBadgesWithOwnership(r);
                     enrichPhotoRoomInfo(r);
                 }
@@ -4848,6 +4867,19 @@ public class MainActivity extends Activity {
             }));
         }
 
+        if (history || refreshFriends) {
+            r.friendsLoading = true;
+            jobs.add(new ProfileSectionLoad(R.string.loading_styles_friends, () -> {
+                PageResult page = fetchPage(id, "friends", "friends", 1, FRIENDS_REQUEST_LIMIT);
+                if (!isActiveToken(token)) return;
+                synchronized (r) {
+                    r.friendsLoading = false;
+                    r.friendsLoadFailed = !page.success && r.friends.isEmpty();
+                    if (page.success) applyFirstFriendPage(r, page, false);
+                    r.friendsPageVersion++;
+                }
+            }));
+        }
         if (history) addHistoricalProfileJobs(jobs, r, token, id, publicProfile);
         if (jobs.isEmpty()) return false;
         int progressEnd = checkAvailability ? 45 : 100;
@@ -4903,25 +4935,9 @@ public class MainActivity extends Activity {
         FutureTask<JSONObject> archiveProfile = new FutureTask<>(() -> r.habboPublic == null && r.dexProfile != null
                 ? copyJsonObject(r.dexProfile) : fetchDirectHabbodexProfile(id));
         jobs.add(new ProfileSectionLoad(R.string.loading_names_history, () -> {
-            ProfileSectionPayload names = fetchCriticalPreviousNames(id, r.name, archiveProfile);
+            ProfileSectionPayload names = fetchCriticalPreviousNames(id, archiveProfile);
             if (!isActiveToken(token) || names.items.isEmpty()) return;
             synchronized (r) { putComplementSectionLocked(r, "previousNames", names.items); }
-        }));
-        jobs.add(new ProfileSectionLoad(R.string.loading_styles_friends, () -> {
-            PageResult page = fetchCriticalFriendsPage(id, 1, 100);
-            if (!isActiveToken(token) || !page.success || page.items.isEmpty()) return;
-            synchronized (r) {
-                r.friends = page.items;
-                r.friendsPagedMode = r.friendsDatesReady = true;
-                r.friendsTotal = Math.max(page.total, Math.max(r.friendsTotal, page.items.size()));
-                r.friendsHasMore = page.hasMore || r.friendsTotal > page.items.size();
-                r.friendsNextPage = r.friendsHasMore ? Math.max(2, page.nextPage) : 0;
-                if (!r.friendsTabSelectionTouched) {
-                    r.friendsTabShowingRemoved = false;
-                    r.friendsTabPage = 1;
-                }
-                reconcileProfileSources(r);
-            }
         }));
         jobs.add(new ProfileSectionLoad(R.string.loading_mottos_history, () -> {
             PageResult page = fetchPage(id, "previous-mottos", "previousMottos", 1, 100);
@@ -4948,18 +4964,8 @@ public class MainActivity extends Activity {
                 enrichPhotoRoomInfo(r);
             }
         }));
-        jobs.add(new ProfileSectionLoad(R.string.loading_history, () -> {
-            PageResult page = fetchPage(id, "previous-friends", "previousFriends", 1, 100);
-            if (!isActiveToken(token) || !page.success) return;
-            synchronized (r) {
-                putComplementSectionLocked(r, "previousFriends", page.items);
-                r.removedFriendsTotal = Math.max(page.total, page.items.size());
-                r.removedFriendsHasMore = page.hasMore || r.removedFriendsTotal > page.items.size();
-                r.removedFriendsNextPage = r.removedFriendsHasMore ? Math.max(2, page.nextPage) : 0;
-            }
-        }));
         jobs.add(new ProfileSectionLoad(R.string.loading_details, () -> {
-            PageResult page = fetchCriticalBadgesPage(id, 1, 100, true);
+            PageResult page = fetchBadgeArchivePage(id, 1);
             if (!isActiveToken(token) || !page.success || page.items.isEmpty()) return;
             synchronized (r) {
                 applyBadgesPage(r, page, true);
@@ -5370,14 +5376,6 @@ public class MainActivity extends Activity {
         );
     }
 
-    private void sleepCriticalRetry(int attempt) {
-        try {
-            Thread.sleep(attempt <= 0 ? 180L : Math.min(700L, 220L + (attempt * 180L)));
-        } catch (InterruptedException interrupted) {
-            Thread.currentThread().interrupt();
-        }
-    }
-
     private void invalidateFiveMinuteJsonCache(String url) {
         if (url == null || url.trim().isEmpty()) return;
         jsonResponseCache.remove(url);
@@ -5392,104 +5390,16 @@ public class MainActivity extends Activity {
         return tryJson(url);
     }
 
-    private ProfileSectionPayload fetchCriticalPreviousNames(
-            String uniqueId,
-            String currentName,
-            FutureTask<JSONObject> archiveProfile
-    ) {
-        ArrayList<JSONObject> combined = new ArrayList<>();
-        String cleanId = uniqueId == null ? "" : uniqueId.trim();
-        String cleanName = currentName == null ? "" : currentName.trim();
-        if (cleanId.isEmpty()) {
-            return ProfileSectionPayload.list("previousNames", combined, false);
+    private ProfileSectionPayload fetchCriticalPreviousNames(String id, FutureTask<JSONObject> archiveProfile) {
+        archiveProfile.run();
+        JSONObject profile = awaitFutureValue(archiveProfile);
+        ArrayList<JSONObject> names = extractDirectHistoryItems(profile, "previousNames");
+        if (!names.isEmpty() || ProfileTaskScope.isRequestCancelled() || !habbodexAvailable) {
+            return ProfileSectionPayload.list("previousNames", names, profile != null);
         }
-
-        boolean receivedAnyValidResponse = false;
-        String listUrl = habbodexListUrl(cleanId, "previous-names", 1, 100);
-
-        // Resposta vazia pode ser transitória. A primeira tentativa pode usar o cache;
-        // as seguintes são obrigatoriamente frescas para não repetir um vazio cacheado.
-        for (int attempt = 0; attempt < 2 && habbodexAvailable && combined.isEmpty(); attempt++) {
-            JSONObject response = unwrap(attempt == 0 ? tryJson(listUrl) : tryJsonFresh(listUrl));
-            if (response != null) {
-                receivedAnyValidResponse = true;
-                ArrayList<JSONObject> items = extractDirectHistoryItems(response, "previousNames");
-                combined = mergeListsEnrichingPrimary(combined, items, true);
-                if (!combined.isEmpty()) break;
-            }
-            if (attempt == 0 && habbodexAvailable) sleepCriticalRetry(attempt);
-        }
-
-        // O perfil completo costuma conter previousNames mesmo quando a rota dedicada
-        // responde [] temporariamente.
-        if (combined.isEmpty() && habbodexAvailable) {
-            archiveProfile.run();
-            JSONObject profile = awaitFutureValue(archiveProfile);
-            if (profile != null) {
-                receivedAnyValidResponse = true;
-                combined = mergeListsEnrichingPrimary(
-                        combined,
-                        extractDirectHistoryItems(profile, "previousNames"),
-                        true
-                );
-            }
-        }
-
-        // Último caminho independente: busca por nick com includePreviousNames=true.
-        if (combined.isEmpty() && habbodexAvailable && !cleanName.isEmpty()) {
-            String suggestUrl = habbodexSuggestUrl(cleanName, currentHotelKey);
-            JSONObject suggest = unwrap(tryJsonFresh(suggestUrl));
-            if (suggest != null) {
-                receivedAnyValidResponse = true;
-                combined = mergeListsEnrichingPrimary(
-                        combined,
-                        extractPreviousNamesFromSuggest(suggest, cleanName),
-                        true
-                );
-            }
-        }
-
-        return ProfileSectionPayload.list(
-                "previousNames",
-                combined,
-                receivedAnyValidResponse
-        );
-    }
-
-    private boolean friendHasAddedDate(JSONObject friend) {
-        if (friend == null) return false;
-        return !firstText(
-                friend,
-                "creationTime", "friendSince", "addedAt", "createdAt", "date",
-                "since", "friendshipSince", "friend_since", "detectedAt", "detected_at"
-        ).isEmpty();
-    }
-
-    private boolean allFriendsHaveAddedDates(ArrayList<JSONObject> friends) {
-        if (friends == null || friends.isEmpty()) return false;
-        for (JSONObject friend : friends) {
-            if (!friendHasAddedDate(friend)) return false;
-        }
-        return true;
-    }
-
-    private PageResult fetchCriticalFriendsPage(
-            String uniqueId,
-            int page,
-            int limit
-    ) {
-        PageResult best = null;
-        String url = habbodexListUrl(uniqueId, "friends", page, limit);
-        for (int attempt = 0; attempt < 3; attempt++) {
-            if (attempt > 0) invalidateFiveMinuteJsonCache(url);
-            PageResult candidate = fetchPage(uniqueId, "friends", "friends", page, limit);
-            if (candidate != null && candidate.success) {
-                best = candidate;
-                if (allFriendsHaveAddedDates(candidate.items)) return candidate;
-            }
-            if (attempt < 2) sleepCriticalRetry(attempt);
-        }
-        return best == null ? new PageResult() : best;
+        JSONObject response = unwrap(tryJson(habbodexListUrl(id, "previous-names", 1, 100)));
+        names = extractDirectHistoryItems(response, "previousNames");
+        return ProfileSectionPayload.list("previousNames", names, response != null || profile != null);
     }
 
     private ProfileSectionPayload fetchDirectHabbodexListSection(
@@ -5725,13 +5635,6 @@ public class MainActivity extends Activity {
                 r.previousMottos,
                 extractList(complement, "previousMottos")
         );
-        r.oldFriends = mergeLists(
-                r.oldFriends,
-                extractList(complement, "previousFriends")
-        );
-        if (hasNamedListDeep(complement, "previousFriends")) {
-            r.removedFriendsDataAvailable = true;
-        }
         applyLocalStylesSource(
                 r,
                 mergeLists(r.allStylesSource, extractList(complement, "previousStyles"))
@@ -5900,11 +5803,11 @@ public class MainActivity extends Activity {
 
     private void sortProfileChronologyNewestFirst(ProfileResult profile) {
         if (profile == null) return;
-        sortJsonNewestFirstMissingFirst(
+        if (!profile.friendsPagedMode) sortJsonNewestFirstMissingFirst(
                 profile.friends,
                 "creationTime", "friendSince", "addedAt", "createdAt", "date"
         );
-        sortJsonNewestFirstMissingFirst(
+        if (!profile.removedFriendsDataAvailable) sortJsonNewestFirstMissingFirst(
                 profile.oldFriends,
                 "removedAt", "leftAt", "date", "creationTime", "friendSince", "createdAt"
         );
@@ -6370,29 +6273,6 @@ public class MainActivity extends Activity {
         return changed;
     }
 
-    private ArrayList<Integer> selectedBadgeLookupPageOrder(ProfileResult r) {
-        ArrayList<Integer> pages = new ArrayList<>();
-        if (r == null) return pages;
-        int total = Math.max(r.badgesTotal, 0);
-        try { total = Math.max(total, Integer.parseInt(r.totalBadges)); } catch(Exception ignored) {}
-        int totalPages = total > 0 ? (int)Math.ceil(total / 100.0) : 0;
-        int loadedCount = r.badgesWithAchievements == null ? 0 : r.badgesWithAchievements.size();
-        int firstUnloaded = Math.max(2, (int)Math.ceil(loadedCount / 100.0) + 1);
-        if (r.badgesNextPage > 1) firstUnloaded = Math.max(firstUnloaded, r.badgesNextPage);
-        if (totalPages >= firstUnloaded) {
-            int left = firstUnloaded, right = totalPages;
-            while (left <= right) {
-                pages.add(left);
-                if (right != left) pages.add(right);
-                left++; right--;
-            }
-        } else if (r.badgesHasMore) {
-            int start = r.badgesNextPage > 1 ? r.badgesNextPage : firstUnloaded;
-            for (int page = start; page < start + 40; page++) pages.add(page);
-        }
-        return pages;
-    }
-
     private void startSelectedBadgeDateLookup(ProfileResult r, int token) {
         if (!habbodexAvailable || r == null || r.officialOnly) return;
         if (r.uniqueId == null || r.uniqueId.trim().isEmpty()
@@ -6408,26 +6288,25 @@ public class MainActivity extends Activity {
         selectedBadgeDateLookupRunningToken = token;
         profileRequestsExecutor.execute(() -> {
             try {
-                ArrayList<Integer> pages;
-                synchronized (r) { pages = selectedBadgeLookupPageOrder(r); }
-                int consecutiveEmptyPages = 0;
-                for (int page : pages) {
-                    if (!isCurrentProfileResult(r, token)) return;
-                    synchronized (r) { if (selectedBadgeCodesMissingDates(r).isEmpty()) break; }
-                    PageResult result = fetchCriticalBadgesPage(r.uniqueId, page, 100, false);
-                    if (!isCurrentProfileResult(r, token)) return;
-                    if (result == null || !result.success || result.items == null || result.items.isEmpty()) {
-                        consecutiveEmptyPages++;
-                        if (r.badgesTotal <= 0 || consecutiveEmptyPages >= 3) break;
-                        continue;
-                    }
-                    consecutiveEmptyPages = 0;
-                    boolean changed;
-                    synchronized (r) { changed = enrichSelectedBadgesFromItems(r, result.items); }
-                    if (changed) runOnUiThread(() -> refreshSelectedBadgesLive(r, token));
-                    try { Thread.sleep(120L); } catch(InterruptedException interrupted) {
+                HashSet<String> codes;
+                synchronized (r) { codes = selectedBadgeCodesMissingDates(r); }
+                for (String code : codes) {
+                    if (!isCurrentProfileResult(r, token) || ProfileTaskScope.isRequestCancelled()
+                            || !habbodexAvailable || SystemClock.elapsedRealtime() < habbodexRateLimitedUntilMs) return;
+                    String url = HabbodexProfilePage.url(r.uniqueId, HabbodexProfilePage.Section.BADGES, 1,
+                            code, false, false, HabbodexProfilePage.Rarity.ANY, HabbodexProfilePage.Sort.LATEST);
+                    try {
+                        HabbodexProfilePage result = HabbodexProfilePage.decode(getJsonAny(url),
+                                1, HabbodexProfilePage.Section.BADGES.limit);
+                        if (!isCurrentProfileResult(r, token)) return;
+                        boolean changed;
+                        synchronized (r) { changed = enrichSelectedBadgesFromItems(r, result.items); }
+                        if (changed) runOnUiThread(() -> refreshSelectedBadgesLive(r, token));
+                    } catch (InterruptedException cancelled) {
                         Thread.currentThread().interrupt();
                         return;
+                    } catch (Exception error) {
+                        AppDiagnostics.failure("selected_badge_date", error);
                     }
                 }
             } finally {
@@ -6476,102 +6355,11 @@ public class MainActivity extends Activity {
 
 
 
-    private boolean allBadgesHaveObtainedDates(ArrayList<JSONObject> list) {
-        if (list == null || list.isEmpty()) return true;
-        for (JSONObject badge : list) {
-            if (badge == null) continue;
-            String code = firstText(badge, "code", "badgeCode");
-            if (code.isEmpty()) continue;
-            if (badgeObtainedDate(badge).isEmpty()) return false;
-        }
-        return true;
+    private PageResult fetchBadgeArchivePage(String uniqueId, int page) {
+        String url = habbodexListUrl(uniqueId, "badges", page, BADGE_ARCHIVE_REQUEST_LIMIT)
+                + "&hideAchievements=false&sort=latest";
+        return decodePageResult(unwrap(tryJson(url)), "badges", page, BADGE_ARCHIVE_REQUEST_LIMIT);
     }
-
-    private PageResult fetchBadgesPageIncludingAchievements(
-            String uniqueId,
-            int page,
-            int limit
-    ) {
-        PageResult out = new PageResult();
-        out.page = Math.max(1, page);
-        out.nextPage = 0;
-        out.hasMore = false;
-        out.total = 0;
-        try {
-            // Sempre baixa o lote completo. "Ocultar conquistas" é somente um
-            // filtro local de UI; assim desativar o botão não depende de uma
-            // segunda consulta e nunca fica preso a uma página já filtrada.
-            String url = habbodexListUrl(uniqueId, "badges", out.page, limit)
-                    + "&hideAchievements=false";
-            JSONObject pageData = unwrap(getJson(url));
-            if (pageData == null) return out;
-            out.success = true;
-            out.items = extractList(pageData, "badges");
-            if (out.items.isEmpty()) out.items = extractList(pageData, "result");
-            if (out.items.isEmpty()) out.items = extractList(pageData, null);
-            out.total = extractTotalCount(pageData);
-
-            JSONObject next = pageData.optJSONObject("next");
-            int nextPage = next == null ? 0 : next.optInt("page", 0);
-            if (nextPage <= 0) {
-                JSONObject pagination = pageData.optJSONObject("pagination");
-                if (pagination != null) {
-                    nextPage = pagination.optInt("nextPage", 0);
-                }
-            }
-            if (nextPage <= 0) {
-                int totalPages = pageData.optInt("totalPages", pageData.optInt("pages", 0));
-                JSONObject pagination = pageData.optJSONObject("pagination");
-                if (pagination != null) {
-                    totalPages = Math.max(
-                            totalPages,
-                            pagination.optInt("totalPages", pagination.optInt("pages", 0))
-                    );
-                }
-                if (totalPages > out.page) nextPage = out.page + 1;
-            }
-            if (nextPage <= 0 && out.items.size() >= limit) {
-                nextPage = out.page + 1;
-            }
-            out.nextPage = nextPage > out.page ? nextPage : 0;
-            out.hasMore = out.nextPage > 0;
-        } catch(Exception ignored) {}
-        return out;
-    }
-
-    private PageResult fetchCriticalBadgesPage(
-            String uniqueId,
-            int page,
-            int limit,
-            boolean initial
-    ) {
-        PageResult best = null;
-        int attempts = initial ? 3 : 2;
-        String url = habbodexListUrl(uniqueId, "badges", page, limit)
-                + "&hideAchievements=false";
-        for (int attempt = 0; attempt < attempts; attempt++) {
-            if (attempt > 0) {
-                invalidateFiveMinuteJsonCache(url);
-                sleepCriticalRetry(attempt);
-            }
-            PageResult candidate = fetchBadgesPageIncludingAchievements(
-                    uniqueId, page, limit
-            );
-            if (candidate != null && candidate.success) {
-                best = candidate;
-                boolean empty = candidate.items == null || candidate.items.isEmpty();
-                if (empty) {
-                    // Um 200 vazio pode ser transitório no WebView/HabboDex. Só
-                    // aceita vazio depois de esgotar as tentativas frescas.
-                    if (attempt >= attempts - 1) return candidate;
-                    continue;
-                }
-                if (allBadgesHaveObtainedDates(candidate.items)) return candidate;
-            }
-        }
-        return best == null ? new PageResult() : best;
-    }
-
 
     private void applyBadgesPage(ProfileResult r, PageResult page, boolean replace) {
         if (r == null || page == null || !page.success) return;
@@ -6627,9 +6415,9 @@ public class MainActivity extends Activity {
         out.hasMore = false;
         out.total = 0;
         try {
-            if (pageData == null || pageData.has("error") || (pageData.has("ok") && !pageData.optBoolean("ok", true))) return out;
+            if (pageData == null || HabbodexProfilePage.hasProviderError(pageData)) return out;
             if (findListArrayDeep(pageData, primaryKey, 0) == null) {
-                out.success = "previousMottos".equals(primaryKey) && pageData.optInt("total", -1) == 0;
+                out.success = pageData.optInt("total", -1) == 0;
                 return out;
             }
             out.success = true;
@@ -7361,6 +7149,11 @@ public class MainActivity extends Activity {
                 r.previousStyles.size(), () -> {
             if (ProfileSectionPolicy.visible(r, "styles") && (!r.previousStyles.isEmpty() || r.stylesHasMore || r.stylesLoading)) addPreviousStyles(r);
         });
+        renderProfileSection("extras", profileCollections.key+dataMode+":"+habbodexAvailable,()->{
+            if(!profileCollections.canQuery())return;
+            new ClothingStrip(true);
+            new ClothingStrip(false);
+        });
         renderProfilePhotos(r, dataMode);
         renderProfileSection("stats", r.online + ":" + r.lastAccess + ":" + r.memberSince + ":" + r.starGems + ":" + r.level
                 + ":" + profileLevelPercent(r) + theme, () -> addStats(r));
@@ -7379,8 +7172,9 @@ public class MainActivity extends Activity {
                 + (r.rooms.isEmpty() && r.officialProfileAttempted) + dataMode, r.rooms.size(), () -> {
             if (ProfileSectionPolicy.visible(r, "rooms") && (hasProfileId || !r.rooms.isEmpty())) addRoomsTabs(r);
         });
-        renderProfileSection("groups", recordsSignature(r.groups) + theme, r.groups.size(), () -> {
-            if (ProfileSectionPolicy.visible(r, "groups") && !r.groups.isEmpty()) addGroups(r.groups);
+        renderProfileSection("groups", recordsSignature(r.groups)+theme+dataMode+r.uniqueId, r.groups.size(), () -> {
+            if(ProfileSectionPolicy.visible(r,"groups") && (!r.groups.isEmpty() || (hasProfileId&&!r.officialOnly)))
+                addGroups(r.groups,hasProfileId&&!r.officialOnly?r.uniqueId:"");
         });
         boolean hasBadges = !r.badgesWithAchievements.isEmpty() || !r.badges.isEmpty();
         renderProfileSection("badges", recordsSignature(r.badgesWithAchievements) + ":" + recordsSignature(r.badges)
@@ -7395,9 +7189,11 @@ public class MainActivity extends Activity {
             r.recordSignatures.clear();
             profileSectionsView.endUpdate();
         }
-        if (focusedTag instanceof Integer && (focusedTag.equals(R.string.profile_friend_search_hint)
+        if (reuse && focusedTag instanceof Integer && (focusedTag.equals(R.string.search_mottos) || focusedTag.equals(R.string.profile_friend_search_hint)
                 || focusedTag.equals(R.string.profile_badge_search_hint)) && !focused.isAttachedToWindow()) {
             EditText replacement = resultWrap.findViewWithTag(focusedTag);
+            if (replacement != null && replacement.getVisibility()==View.GONE && replacement.getTag(R.id.expand_search) instanceof View)
+                ((View)replacement.getTag(R.id.expand_search)).performClick();
             if (replacement != null && replacement.requestFocus()) {
                 replacement.setSelection(Math.max(0, Math.min(cursor, replacement.length())));
             }
@@ -7810,12 +7606,13 @@ public class MainActivity extends Activity {
     private void addPreviousNames(ArrayList<JSONObject> list) {
         if (list.isEmpty()) return;
         LinearLayout c = sectionCard(t(R.string.previous_names), list.size(), true);
+        if(list.size()==1){c.addView(previousNameRow(list.get(0)));return;}
         ScrollView sv = new ScrollView(this);
-        sv.setVerticalScrollBarEnabled(true);
         sv.setScrollbarFadingEnabled(false);
         tintScrollBar(sv);
+        sv.addOnLayoutChangeListener((view,a,b,d,e,f,g,h,i)->view.setVerticalScrollBarEnabled(view.canScrollVertically(1)||view.canScrollVertically(-1)));
         sv.setOnTouchListener((view, event) -> {
-            view.getParent().requestDisallowInterceptTouchEvent(true);
+            if(view.canScrollVertically(1)||view.canScrollVertically(-1))view.getParent().requestDisallowInterceptTouchEvent(true);
             return false;
         });
         LinearLayout inner = new LinearLayout(this); inner.setOrientation(LinearLayout.VERTICAL);
@@ -7833,8 +7630,9 @@ public class MainActivity extends Activity {
     }
 
     private void addPreviousMottos(ProfileResult profile) {
-        List<JSONObject> missions = profile.previousMottos;
-        if (missions.isEmpty()) return;
+        if (profile.previousMottos.isEmpty()) return;
+        ProfileCollections state=profileCollections;
+        List<JSONObject> missions=new ArrayList<>(profile.previousMottos);
 
         LinearLayout card = sectionCard(null, 0, false);
         TextView title = habboText(t(R.string.previous_mottos), 19, true);
@@ -7843,7 +7641,7 @@ public class MainActivity extends Activity {
         FrameLayout quote = new FrameLayout(this);
         card.addView(quote, lp(-1, -2, 0, 0, 0, 6));
 
-        int total = missions.size();
+
         int pending = profileCollections.pendingMottoIndex;
         int position = profile.previousMottosSlideIndex;
         if (pending >= 0 && pending < missions.size()) position = pending;
@@ -7875,6 +7673,14 @@ public class MainActivity extends Activity {
         card.addView(counter, lp(-1, -2, 0, 0, 0, 0));
 
         draw[0] = () -> {
+            int total=missions.size();
+            dots.setVisibility(total>1?View.VISIBLE:View.GONE);
+            counter.setVisibility(total>0?View.VISIBLE:View.GONE);
+            if(total==0){
+                quote.removeAllViews();
+                quote.addView(centerNote(t(profile.mottosHasMore?R.string.generic_loading:R.string.no_matches)));
+                return;
+            }
             JSONObject mission = missions.get(index[0]);
             LinearLayout slide = missionQuoteSlide(mottoHistoryText(mission),
                     niceDate(firstText(mission, "changedAt", "date", "timestamp", "createdAt")));
@@ -7907,10 +7713,10 @@ public class MainActivity extends Activity {
             }
             counter.setText(formatCount(index[0] + 1) + " / " + formatCount(total));
             dots.setVisibility(visible > 1 ? View.VISIBLE : View.GONE);
-            syncPreviousMottoSlideIndex(profile, index[0]);
+            if(state.mottoQuery.isEmpty()) syncPreviousMottoSlideIndex(profile, index[0]);
         };
 
-        quote.setOnClickListener(v -> copyMissionText(mottoHistoryText(missions.get(index[0]))));
+        quote.setOnClickListener(v -> {if(!missions.isEmpty())copyMissionText(mottoHistoryText(missions.get(index[0])));});
         float[] gestureStart = new float[2];
         quote.setOnTouchListener((view, event) -> {
             switch (event.getActionMasked()) {
@@ -7938,7 +7744,20 @@ public class MainActivity extends Activity {
                     return true;
             }
         });
-        draw[0].run();
+        java.util.function.Consumer<String> filter = value -> {
+            state.mottoQuery=value;
+            missions.clear();
+            String q=value.trim().toLowerCase(Locale.ROOT);
+            for(JSONObject m:profile.previousMottos)
+                if(mottoHistoryText(m).toLowerCase(Locale.ROOT).contains(q))missions.add(m);
+            index[0]=q.isEmpty()?Math.max(0,Math.min(profile.previousMottosSlideIndex,missions.size()-1)):0;
+            draw[0].run();
+        };
+        EditText search=addCollectionSearch(card,R.string.search_mottos,state.mottoQuery,state.mottoQuery,filter,v->{});
+        card.removeView(search);
+        card.addView(search,1);
+        filterHeader(card,title,search);
+        if(state.mottoQuery.isEmpty())draw[0].run();else filter.accept(state.mottoQuery);
     }
 
     static int firstVisibleMottoDot(int selected, int selectable, int visible) {
@@ -8260,10 +8079,10 @@ public class MainActivity extends Activity {
             txt.addView(tradeable, lp(-2, -2, 0, 5, 0, 0));
         }
         JSONArray prices = ClothingDetails.prices(catalogue, currentHotelKey);
-        JSONObject offer = prices == null ? null : prices.optJSONObject(0);
+        JSONObject offer = ClothingDetails.firstOffer(prices);
         if (offer != null) {
             ArrayList<String> spoken = new ArrayList<>();
-            SpannableStringBuilder value = clothingPriceText(offer, spoken);
+            SpannableStringBuilder value = clothingPriceText(catalogue, offer, spoken);
             if (value.length() > 0) {
                 TextView price = text("", 13, primaryTextColor(), false);
                 price.setText(value);
@@ -8824,7 +8643,7 @@ public class MainActivity extends Activity {
         JSONArray prices=ClothingDetails.prices(data,currentHotelKey);
         if(prices!=null)for(int i=0;i<prices.length();i++) {
             JSONObject offer=prices.optJSONObject(i); if(offer==null)continue;
-            LinearLayout price=clothingPriceInfoRow(offer);
+            LinearLayout price=clothingPriceInfoRow(data,offer);
             if(price!=null)target.addView(price);
         }
         if(data.has("tradeable"))target.addView(visualItemInfoRow(t(R.string.item_tradeable),t(data.optBoolean("tradeable")?R.string.value_yes:R.string.value_no)));
@@ -8832,23 +8651,24 @@ public class MainActivity extends Activity {
         if(data.optBoolean("bundleExclusive"))target.addView(visualItemInfoRow(t(R.string.item_bundle_exclusive),t(R.string.value_yes)));
     }
 
-    private LinearLayout clothingPriceInfoRow(JSONObject offer) {
+    private LinearLayout clothingPriceInfoRow(JSONObject data,JSONObject offer) {
         ArrayList<String> spokenValues = new ArrayList<>();
-        SpannableStringBuilder values = clothingPriceText(offer, spokenValues);
+        SpannableStringBuilder values = clothingPriceText(data, offer, spokenValues);
         if (values.length() == 0) return null;
         LinearLayout row = visualItemInfoRow(t(R.string.item_price), values);
         row.getChildAt(1).setContentDescription(TextUtils.join(", ", spokenValues));
         return row;
     }
 
-    private SpannableStringBuilder clothingPriceText(JSONObject offer, ArrayList<String> spokenValues) {
+    private SpannableStringBuilder clothingPriceText(JSONObject data, JSONObject offer, ArrayList<String> spokenValues) {
         SpannableStringBuilder values = new SpannableStringBuilder();
-        String[] currencies = {"credits", "diamonds", "duckets"};
-        int[] icons = {R.drawable.credits, R.drawable.diamonds, R.drawable.duckets};
-        int[] labels = {R.string.currency_credits, R.string.currency_diamonds, R.string.currency_duckets};
+        boolean note=ClothingDetails.legacyEmerald(data);
+        String[] currencies = ClothingDetails.CURRENCIES;
+        int[] icons = {R.drawable.credits, R.drawable.diamonds, R.drawable.duckets, R.drawable.silver, note?R.drawable.emerald_note:R.drawable.emerald};
+        int[] labels = {R.string.currency_credits, R.string.currency_diamonds, R.string.currency_duckets,R.string.currency_silver,R.string.currency_emerald};
         for (int i = 0; i < currencies.length; i++) {
             String currency = currencies[i];
-            if (!offer.has(currency) || offer.isNull(currency) || !(offer.optDouble(currency, -1) >= 0)) continue;
+            if (!ClothingDetails.positive(offer,currency)) continue;
             String amount = formatNumericText(offer.optString(currency, ""));
             if (values.length() > 0) values.append("\u2002\u2002");
             Drawable icon = getDrawable(icons[i]).mutate();
@@ -8856,7 +8676,7 @@ public class MainActivity extends Activity {
                 ((BitmapDrawable) icon).setFilterBitmap(false);
                 ((BitmapDrawable) icon).setDither(false);
             }
-            icon.setBounds(0, 0, dp(15), dp(15));
+            icon.setBounds(0, 0, dp(icons[i]==R.drawable.emerald_note?27:15), dp(15));
             int start = values.length();
             values.append("\uFFFC\u00A0").append(amount);
             values.setSpan(new android.text.style.ImageSpan(icon, android.text.style.ImageSpan.ALIGN_BOTTOM),
@@ -8879,11 +8699,11 @@ public class MainActivity extends Activity {
         ImageView image = new ImageView(this);
         image.setScaleType(ImageView.ScaleType.FIT_CENTER);
         preview.addView(image, new FrameLayout.LayoutParams(dp(96), dp(96), Gravity.CENTER));
-        String fullImage=ClothingDetails.image(item,false);
-        if(!fullImage.isEmpty())loadClothingImage(image, item, false);
-        else setClothingRarityIcon(image,item);
+        setClothingRarityIcon(image,item);
         LinearLayout info = collectionContent(body);
         appendClothingInformation(info, item);
+        String fitting=FittingRoom.selectedParts(item);
+        if(!fitting.isEmpty())actionRow(body,t(R.string.try_piece),()->{dialog.dismiss();showVisualEditorDialog(fitting);});
         TextView close=dialogButton(t(R.string.close)); body.addView(close,lp(-1,dp(46),0,4,0,0));
         close.setOnClickListener(v -> dialog.dismiss());
         dialog.setContentView(scroll);
@@ -8898,9 +8718,7 @@ public class MainActivity extends Activity {
                 if (!dialog.isShowing()) return;
                 info.removeAllViews();
                 appendClothingInformation(info, extra);
-                if (!ClothingDetails.catalogueIcon(extra).equals(ClothingDetails.catalogueIcon(item))) {
-                    loadClothingImage(image, extra, false);
-                }
+                if(image.getDrawable()==null)setClothingRarityIcon(image,extra);
             });
         });
         dialog.setOnDismissListener(v -> {
@@ -9210,7 +9028,7 @@ public class MainActivity extends Activity {
         dateText.setGravity(Gravity.CENTER);
         box.addView(dateText, lp(-1, -2, 0, 8, 0, 0));
         if (!url.isEmpty()) {
-            loadImageNearViewport(image, mainScroll, () -> Glide.with(this).load(url)
+            loadNearViewport(image, mainScroll, () -> Glide.with(this).load(url)
                     .diskCacheStrategy(DiskCacheStrategy.DATA).dontAnimate().into(image));
             box.setOnClickListener(v -> openPhoto.run());
         }
@@ -10328,7 +10146,7 @@ public class MainActivity extends Activity {
         profileRequestsExecutor.execute(() -> {
             boolean succeeded = false;
             try {
-                PageResult next = fetchCriticalBadgesPage(r.uniqueId, nextPage, 100, false);
+                PageResult next = fetchBadgeArchivePage(r.uniqueId, nextPage);
                 if (!isCurrentProfileResult(r, token) || next == null || !next.success) return;
                 if (next.items.isEmpty() && next.hasMore) return;
                 synchronized (r) {
@@ -10369,14 +10187,16 @@ public class MainActivity extends Activity {
         if (!isCurrentProfileResult(source, token)) return false;
         int nextPage;
         if (removed) {
-            if (source.removedFriendsLoading || rendered.removedFriendsLoading || !source.removedFriendsHasMore) return false;
-            nextPage = Math.max(2, source.removedFriendsNextPage);
+            if (source.removedFriendsLoading || rendered.removedFriendsLoading) return false;
+            if (source.removedFriendsDataAvailable && !source.removedFriendsHasMore) return false;
+            nextPage = source.removedFriendsDataAvailable ? Math.max(2, source.removedFriendsNextPage) : 1;
             source.removedFriendsLoadFailed = rendered.removedFriendsLoadFailed = false;
             source.removedFriendsLoading = rendered.removedFriendsLoading = true;
             rendered.removedFriendsPageVersion = ++source.removedFriendsPageVersion;
         } else {
-            if (source.friendsLoading || rendered.friendsLoading || !source.friendsHasMore) return false;
-            nextPage = Math.max(2, source.friendsNextPage);
+            if (source.friendsLoading || rendered.friendsLoading
+                    || (!source.friendsHasMore && !source.friendsLoadFailed)) return false;
+            nextPage = Math.max(1, source.friendsNextPage);
             source.friendsLoadFailed = rendered.friendsLoadFailed = false;
             source.friendsLoading = rendered.friendsLoading = true;
             rendered.friendsPageVersion = ++source.friendsPageVersion;
@@ -10384,13 +10204,18 @@ public class MainActivity extends Activity {
         String endpoint = removed ? "previous-friends" : "friends";
         String key = removed ? "previousFriends" : "friends";
         profileRequestsExecutor.execute(() -> {
-            PageResult response = fetchPage(source.uniqueId, endpoint, key, nextPage, 100);
+            PageResult response = fetchPage(source.uniqueId, endpoint, key, nextPage, FRIENDS_REQUEST_LIMIT);
             if (!isCurrentProfileResult(source, token)) return;
             ProfileResult page;
             synchronized (source) {
                 boolean succeeded = false;
                 try {
-                    succeeded = response.success && appendFriendPage(source, response, removed, nextPage);
+                    if (response.success && nextPage == 1) {
+                        applyFirstFriendPage(source, response, removed);
+                        succeeded = true;
+                    } else if (response.success) {
+                        succeeded = appendFriendPage(source, response, removed, nextPage);
+                    }
                 } catch (RuntimeException error) {
                     AppDiagnostics.failure(removed ? "removed_friends_page" : "friends_page", error);
                 }
@@ -10424,6 +10249,28 @@ public class MainActivity extends Activity {
             });
         });
         return true;
+    }
+
+    private void applyFirstFriendPage(ProfileResult profile, PageResult page, boolean removed) {
+        int total = Math.max(page.total, page.items.size());
+        if (removed) {
+            profile.oldFriends = page.items;
+            sortJsonNewestFirstMissingFirst(profile.oldFriends,
+                    "removedAt", "leftAt", "date", "creationTime", "friendSince", "createdAt");
+            profile.removedFriendsTotal = total;
+            profile.removedFriendsHasMore = page.hasMore;
+            profile.removedFriendsNextPage = page.nextPage;
+            profile.removedFriendsDataAvailable = true;
+        } else if (!page.items.isEmpty()) {
+            profile.friends = page.items;
+            profile.friendsPagedMode = profile.friendsDatesReady = true;
+            profile.friendsTotal = total;
+            profile.friendsHasMore = page.hasMore;
+            profile.friendsNextPage = page.nextPage;
+            reconcileProfileSources(profile);
+            sortJsonNewestFirstMissingFirst(profile.friends,
+                    "creationTime", "friendSince", "addedAt", "createdAt", "date");
+        }
     }
 
     private boolean appendFriendPage(ProfileResult profile, PageResult page, boolean removed, int requested) {
@@ -10470,12 +10317,16 @@ public class MainActivity extends Activity {
         final ProfileItems deletedPhotos = new ProfileItems(HabbodexProfilePage.Section.DELETED_PHOTOS);
         final ProfileItems previousRooms = new ProfileItems(HabbodexProfilePage.Section.PREVIOUS_ROOMS);
         final ProfileItems badges = new ProfileItems(HabbodexProfilePage.Section.BADGES);
+        String mottoQuery = "";
         String friendDraft = "", friendSearch = "", badgeDraft = "", badgeSearch = "";
         boolean friendsOnlineOnly, showingDeletedPhotos, photosTabSelectionTouched, showingPreviousRooms;
         int deletedPhotosScrollX, pendingFriendsPage, pendingMottoIndex = -1;
         int roomsPage = 1;
         ProfilePagePosition pagePosition;
         java.util.function.Consumer<Boolean> redrawFriendsPage;
+        PresenceRepository.FriendsSnapshot officialOnlinePresence;
+        long officialOnlineCheckedAt;
+        boolean officialOnlineLoading;
         HabbodexProfilePage.Rarity rarity = HabbodexProfilePage.Rarity.ANY;
         HabbodexProfilePage.Sort sort = HabbodexProfilePage.Sort.LATEST;
 
@@ -10531,6 +10382,7 @@ public class MainActivity extends Activity {
                     list.request = null;
                     list.failed = page == null;
                     if (page != null) {
+                        if (!list.loaded) list.loadedAtMs = SystemClock.elapsedRealtime();
                         if (page.total >= 0) list.total = page.total;
                         int previousSize = list.items.size();
                         for (JSONObject record : page.items) {
@@ -10565,6 +10417,36 @@ public class MainActivity extends Activity {
             if (!list.loaded && !list.failed) load(list, 1, perPage);
         }
 
+        void loadOfficialOnlineFriends() {
+            if (!active() || !appInForeground || officialOnlineLoading || profile.uniqueId.isEmpty()) return;
+            String hotel = profile.hotelKey, id = profile.uniqueId;
+            officialOnlineLoading = true;
+            profileRequestsExecutor.execute(() -> {
+                PresenceRepository.FriendsSnapshot fresh = new PresenceRepository().fetchFriends(hotel, id);
+                runOnUiThread(() -> {
+                    if (!active()) return;
+                    officialOnlineLoading = false;
+                    officialOnlinePresence = fresh;
+                    officialOnlineCheckedAt = SystemClock.elapsedRealtime();
+                    if (profile.officialOnly && friendsOnlineOnly && friends.redraw != null) friends.redraw.run();
+                });
+            });
+        }
+
+        void refreshOnlineFriendsAfterPause() {
+            if (!friendsOnlineOnly || profile.friendsTabShowingRemoved || friends.redraw == null) return;
+            long now = SystemClock.elapsedRealtime();
+            if (profile.officialOnly && officialOnlinePresence != null
+                    && now - officialOnlineCheckedAt >= FriendPresenceController.INTERVAL_MS) {
+                officialOnlinePresence = null;
+                friends.redraw.run();
+            } else if (!profile.officialOnly && friends.loaded
+                    && now - friends.loadedAtMs >= FriendPresenceController.INTERVAL_MS) {
+                friends.reset();
+                friends.redraw.run();
+            }
+        }
+
         JSONObject saveForResume() throws JSONException {
             JSONObject saved = new JSONObject()
                     .put("friendDraft", friendDraft).put("friendSearch", friendSearch)
@@ -10575,11 +10457,11 @@ public class MainActivity extends Activity {
                     .put("showingPreviousRooms", showingPreviousRooms)
                     .put("deletedPhotosScrollX", deletedPhotosScrollX)
                     .put("roomsPage", roomsPage).put("rarity", rarity.name()).put("sort", sort.name());
-            for (ProfileItems list : new ProfileItems[]{friends, removedFriends, deletedPhotos, previousRooms, badges}) {
+            for (ProfileItems list : new ProfileItems[]{deletedPhotos, previousRooms, badges}) {
                 if (!list.loaded) continue;
                 saved.put(list.section.endpoint, new JSONObject()
                         .put("items", new JSONArray(list.items)).put("total", list.total)
-                        .put("next", list.next).put("page", list.page));
+                        .put("next", list.next).put("page", list.page).put("limit", list.section.limit));
             }
             return saved;
         }
@@ -10602,9 +10484,10 @@ public class MainActivity extends Activity {
             photosTabSelectionTouched = saved.optBoolean("photosTabSelectionTouched");
             showingPreviousRooms = saved.optBoolean("showingPreviousRooms");
             deletedPhotosScrollX = Math.max(0, saved.optInt("deletedPhotosScrollX"));
-            for (ProfileItems list : new ProfileItems[]{friends, removedFriends, deletedPhotos, previousRooms, badges}) {
+            for (ProfileItems list : new ProfileItems[]{deletedPhotos, previousRooms, badges}) {
                 JSONObject contents = saved.optJSONObject(list.section.endpoint);
-                if (contents == null) continue;
+                if (contents == null || (list.section == HabbodexProfilePage.Section.BADGES
+                        && contents.optInt("limit", BADGE_ARCHIVE_REQUEST_LIMIT) != list.section.limit)) continue;
                 for (JSONObject record : ProfileResumeSnapshot.records(contents, "items")) {
                     if (list.seen.add(profileCollectionItemKey(record))) list.items.add(record);
                 }
@@ -10626,6 +10509,7 @@ public class MainActivity extends Activity {
         final ArrayList<JSONObject> items = new ArrayList<>();
         final HashSet<String> seen = new HashSet<>();
         int total = -1, next = 1, page = 1, requestedPage = 1, generation;
+        long loadedAtMs;
         boolean loaded, loading, failed;
         Future<?> request;
         Runnable redraw;
@@ -10641,6 +10525,7 @@ public class MainActivity extends Activity {
             items.clear();
             seen.clear();
             total = -1;
+            loadedAtMs = 0L;
             next = page = requestedPage = 1;
             loaded = loading = failed = false;
         }
@@ -10694,10 +10579,10 @@ public class MainActivity extends Activity {
         return content;
     }
 
-    private void addCollectionSearch(LinearLayout card, int hint, String draft, String applied,
+    private EditText addCollectionSearch(LinearLayout card, int hint, String draft, String applied,
                                      java.util.function.Consumer<String> edit,
                                      java.util.function.Consumer<String> submit) {
-        EditText field = new EditText(this);
+        EditText field = themedField();
         field.setTag(hint);
         field.setInputType(InputType.TYPE_CLASS_TEXT | InputType.TYPE_TEXT_FLAG_NO_SUGGESTIONS);
         field.setSingleLine(true);
@@ -10739,6 +10624,7 @@ public class MainActivity extends Activity {
             return true;
         });
         card.addView(field, lp(-1, dp(46), 0, 0, 0, 4));
+        return field;
     }
 
     private void collectionProgress(LinearLayout content) {
@@ -10795,8 +10681,6 @@ public class MainActivity extends Activity {
         boolean remoteAvailable = collections.canQuery();
         addCollectionTabs(card, current, remoteAvailable ? removed : null);
 
-        if (remoteAvailable && !profile.friendsDatesReady && !profile.oldFriends.isEmpty()
-                && !profile.friendsTabSelectionTouched) profile.friendsTabShowingRemoved = true;
         Runnable[] redraw = new Runnable[1];
         Switch online = settingsSwitch(t(R.string.profile_friends_online_only), collections.friendsOnlineOnly);
         online.setMinHeight(dp(46));
@@ -10823,10 +10707,15 @@ public class MainActivity extends Activity {
                     && (removedSelected ? !collections.friendSearch.isEmpty() : filteringCurrent);
             ProfileItems matches = removedSelected ? collections.removedFriends : collections.friends;
             ArrayList<JSONObject> data = removedSelected ? profile.oldFriends : profile.friends;
+            boolean officialOnline = profile.officialOnly && collections.friendsOnlineOnly;
+            PresenceRepository.FriendsSnapshot knownPresence = officialOnline ? collections.officialOnlinePresence : null;
             if (profile.officialOnly && filteringCurrent) {
-                data = OfficialProfileFilters.friends(data, collections.friendSearch, collections.friendsOnlineOnly);
+                if (!officialOnline || knownPresence != null) {
+                    data = OfficialProfileFilters.friends(data, collections.friendSearch, officialOnline, knownPresence);
+                }
             }
             int currentCount = profile.officialOnly ? data.size() : Math.max(profile.friendsTotal, profile.friends.size());
+            if (officialOnline && (knownPresence == null || !knownPresence.available)) currentCount = -1;
             if (filteringCurrent && remoteAvailable && (!removedSelected || collections.friends.loaded)) {
                 currentCount = collections.friends.loaded ? collections.friends.count() : -1;
             }
@@ -10841,15 +10730,28 @@ public class MainActivity extends Activity {
                         HabbodexProfilePage.FRIEND_SEARCH_MIN_LENGTH)));
                 return;
             }
+            if (officialOnline && (knownPresence == null || !knownPresence.available)) {
+                if (knownPresence == null || collections.officialOnlineLoading) {
+                    collectionProgress(content);
+                    collections.loadOfficialOnlineFriends();
+                } else collectionFailure(content, () -> {
+                    collections.officialOnlinePresence = null;
+                    redraw[0].run();
+                });
+                return;
+            }
             if (filtering) {
                 collections.loadFirst(matches, perPage);
                 if (matches.loaded) {
-                    renderFriendsPage(content, matches.items, matches.page, perPage, removedSelected, null);
+                    renderFriendsPage(content, matches.items, matches.page, perPage, removedSelected, profile.uniqueId);
                 } else if (matches.loading) collectionProgress(content);
                 remoteCollectionPager(card, content, collections, matches, perPage, ProfilePageSection.FRIENDS, redraw[0]);
                 return;
             }
 
+            if (removedSelected && !profile.removedFriendsDataAvailable && !profile.removedFriendsLoadFailed) {
+                loadMoreFriendPage(profile, true);
+            }
             boolean loading = removedSelected ? profile.removedFriendsLoading : profile.friendsLoading;
             boolean failed = removedSelected ? profile.removedFriendsLoadFailed : profile.friendsLoadFailed;
             boolean more = removedSelected ? profile.removedFriendsHasMore : profile.friendsHasMore;
@@ -10870,8 +10772,7 @@ public class MainActivity extends Activity {
                     && !(removedSelected && profile.removedFriendsDataAvailable)) {
                 content.addView(centerNote(t(R.string.not_available)));
             } else if (!failed || !data.isEmpty()) {
-                renderFriendsPage(content, data, page, perPage, removedSelected,
-                        profile.officialOnly && collections.friendsOnlineOnly ? null : profile.uniqueId);
+                renderFriendsPage(content, data, page, perPage, removedSelected, profile.uniqueId);
             }
             int total = removedSelected ? profile.removedFriendsTotal : profile.friendsTotal;
             int totalPages = more ? Math.max(available + 1, loadedPages(total, perPage)) : available;
@@ -10906,6 +10807,8 @@ public class MainActivity extends Activity {
         removed.setOnClickListener(v -> selectFriendTab(profile, true, redraw[0]));
         online.setOnCheckedChangeListener((button, checked) -> {
             collections.friendsOnlineOnly = checked;
+            if (checked && SystemClock.elapsedRealtime() - collections.officialOnlineCheckedAt
+                    >= FriendPresenceController.INTERVAL_MS) collections.officialOnlinePresence = null;
             collections.friends.reset();
             collections.friendSearch = collections.friendDraft.trim();
             collections.removedFriends.reset();
@@ -10929,29 +10832,38 @@ public class MainActivity extends Activity {
     }
 
     private void renderFriendsPage(LinearLayout content, ArrayList<JSONObject> data, int page, int per, boolean removed, String ownerId) {
-        boolean livePresence = ownerId != null;
-        if (livePresence) {
-            friendPresence.beginPage(activeSearchToken + ":" + currentHotelKey + ":" + removed + ":" + page,
-                    currentHotelKey, removed ? "" : ownerId);
+        ProfileCollections collections = profileCollections;
+        String search = collections == null ? "" : collections.friendSearch;
+        boolean onlineOnly = collections != null && collections.friendsOnlineOnly;
+        friendPresence.beginPage(activeSearchToken + ":" + currentHotelKey + ":" + removed + ":" + page
+                        + ":" + onlineOnly + ":" + search,
+                currentHotelKey, removed ? "" : ownerId);
+        if (!removed && onlineOnly && collections.profile.officialOnly) {
+            friendPresence.useSnapshot(collections.officialOnlinePresence, collections.officialOnlineCheckedAt);
         }
         if (data.isEmpty()) { content.addView(centerNote(removed ? t(R.string.no_removed_friend_found) : t(R.string.no_friend_found))); return; }
         int start = Math.max(0, (page-1)*per), end = Math.min(data.size(), start+per);
         for (int i=start; i<end; i+=2) {
             LinearLayout row = new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL); content.addView(row, lp(-1, -2, 0, 0, 0, 12));
-            View second = i + 1 < end ? friendCard(data.get(i + 1), removed, livePresence) : new Space(this);
-            row.addView(friendCard(data.get(i), removed, livePresence), new LinearLayout.LayoutParams(0, -1, 1));
+            View second = i + 1 < end ? friendCard(data.get(i + 1), removed) : new Space(this);
+            row.addView(friendCard(data.get(i), removed), new LinearLayout.LayoutParams(0, -1, 1));
             LinearLayout.LayoutParams right = new LinearLayout.LayoutParams(0, -1, 1);
             right.leftMargin = dp(12);
             row.addView(second, right);
         }
     }
 
-    private LinearLayout friendCard(JSONObject f, boolean removed, boolean livePresence) {
+    private LinearLayout friendCard(JSONObject f, boolean removed) {
+        return profileCard(f,removed,null,currentHotelKey);
+    }
+
+    private LinearLayout profileCard(JSONObject f, boolean removed, Dialog groupDialog, String hotel) {
+        boolean member=groupDialog!=null;
         boolean banned = resolveBannedFromHistoricalData(f);
         LinearLayout card = new LinearLayout(this);
         card.setOrientation(LinearLayout.VERTICAL);
         card.setGravity(Gravity.CENTER);
-        card.setMinimumHeight(dp(124));
+        card.setMinimumHeight(dp(member?104:124));
         card.setPadding(dp(8), dp(4), dp(8), dp(8));
         int fill = lightTheme ? Color.rgb(250, 250, 250) : Color.argb(20, 255, 255, 255);
         int redBorder = Color.argb(75, 255, 64, 64);
@@ -10964,9 +10876,9 @@ public class MainActivity extends Activity {
 
         String nick = firstText(f, "name", "username", "habboName");
         String n = nick.isEmpty() ? t(R.string.profile) : nick;
-        String fig = firstText(f, "figureString", "figure", "look", "avatarFigureString");
+        String fig = firstText(f, "figureString", "habboFigure", "figure", "look", "avatarFigureString");
         String fid = firstText(f, "uniqueId", "id", "habboId");
-        String date = removed
+        String date = member ? "" : removed
                 ? firstText(f, "removedAt", "leftAt", "date", "creationTime", "friendSince", "createdAt")
                 : firstText(f, "creationTime", "friendSince", "addedAt", "createdAt", "date");
         Date activityDate = parseHabboDate(date);
@@ -10979,7 +10891,14 @@ public class MainActivity extends Activity {
         FrameLayout.LayoutParams hp = new FrameLayout.LayoutParams(-1, dp(62), Gravity.BOTTOM | Gravity.CENTER_HORIZONTAL);
         hp.bottomMargin = dp(-2);
         headWrap.addView(head, hp);
-        loadHeadImageForKnownProfile(head, fig, fid, nick, currentHotelKey);
+        if(member) loadHeadImageForKnownProfile(head,fig,fid,nick,hotel);
+        else loadNearViewport(head, mainScroll, () -> loadHeadImageForKnownProfile(head, fig, fid, nick, hotel));
+        if(member && GroupMetadata.role(f)!=GroupMetadata.MEMBER){
+            FrameLayout.LayoutParams admin=new FrameLayout.LayoutParams(dp(21),dp(21),Gravity.START|Gravity.TOP);
+            admin.topMargin=dp(8);
+            admin.setMarginStart(dp(5));
+            headWrap.addView(groupMetadataIcon(GroupMetadata.role(f)==GroupMetadata.OWNER?"crown":"shield",accentTextColor(),groupUserRoleLabel(f)),admin);
+        }
 
         if (isRecent(activityDate)) {
             TextView novo = text(newBadgeLabel(), 9, Color.WHITE, true);
@@ -11004,8 +10923,12 @@ public class MainActivity extends Activity {
                 indicator.setContentDescription(status);
                 card.setContentDescription(n + ", " + status);
             };
-            if (livePresence) friendPresence.bind(card, currentHotelKey, fid, n, showPresence);
-            else showPresence.changed(PresenceRepository.readState(f));
+            if(member) {
+                Boolean online=optBoolNullable(f,"online","isOnline");
+                showPresence.changed(online==null?PresenceRepository.State.UNKNOWN:
+                        online?PresenceRepository.State.ONLINE:PresenceRepository.State.OFFLINE);
+            } else if (!fid.isEmpty() || !nick.isEmpty()) friendPresence.bind(card, hotel, fid, nick, showPresence);
+            else showPresence.changed(PresenceRepository.State.UNKNOWN);
         }
 
         TextView name = habboText(n, 14, true);
@@ -11023,19 +10946,42 @@ public class MainActivity extends Activity {
             card.addView(d, lp(-1,-2,0,0,0,0));
         }
 
-        final String fname = n;
-        final String friendId = fid;
-        bindProfileCardOpenAndHold(
-                card,
-                nick,
-                currentHotelKey,
-                fig,
-                friendId,
-                banned,
-                f,
-                () -> openProfileReference(fname, friendId, fig, currentHotelKey)
-        );
-        if (livePresence && !removed && profileFriendTutorialTarget == null) profileFriendTutorialTarget = card;
+        if(member && !banned && !fid.isEmpty() && !f.optBoolean("online") && habbodexAvailable
+                && !f.has("_checkedBan") && optBoolNullableDeep(f,"isBanned","banned","is_banned","ban")==null){
+            card.post(()->{
+                if(!card.isAttachedToWindow() || !groupDialog.isShowing())return;
+                Future<?> check=memberChecks.submit(()->{
+                    if(!habbodexAvailable || ProfileTaskScope.isRequestCancelled())return;
+                    JSONObject info=fetchDirectHabbodexProfile(fid);
+                    if(info==null || ProfileTaskScope.isRequestCancelled())return;
+                    boolean flagged=resolveBannedFromHistoricalData(info);
+                    uiHandler.post(()->{
+                        if(!card.isAttachedToWindow() || !groupDialog.isShowing())return;
+                        try{
+                            f.put("_checkedBan",true);
+                            if(!flagged)return;
+                            f.put("isBanned",true);
+                        }catch(JSONException ignored){return;}
+                        card.setBackground(round(bannedFill,dp(18),Color.TRANSPARENT,0));
+                        if(lightTheme)name.setTextColor(Color.BLACK);
+                        headWrap.removeView(indicator);
+                        headWrap.addView(new IconView(this,"ban"),indicatorParams);
+                        card.setContentDescription(n+", "+t(R.string.profile_banned));
+                        Runnable listener=memberBanListeners.get(f);
+                        if(listener!=null)listener.run();
+                    });
+                });
+                card.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
+                    public void onViewAttachedToWindow(View v){}
+                    public void onViewDetachedFromWindow(View v){check.cancel(true);}
+                });
+            });
+        }
+        bindProfileCardOpenAndHold(card,nick,hotel,fig,fid,banned,f,groupDialog,()->{
+            if(member)groupDialog.dismiss();
+            openProfileReference(n,fid,fig,hotel);
+        });
+        if (!member && !removed && profileFriendTutorialTarget == null) profileFriendTutorialTarget = card;
         return card;
     }
 
@@ -11266,7 +11212,7 @@ public class MainActivity extends Activity {
         String image = getRoomImageUrl(room);
         img.setImageResource(R.drawable.quarto);
         if (!image.isEmpty()) {
-            loadImageNearViewport(img, mainScroll, () -> Glide.with(this).load(image)
+            loadNearViewport(img, mainScroll, () -> Glide.with(this).load(image)
                     .dontAnimate().placeholder(R.drawable.quarto).error(R.drawable.quarto).into(img));
         }
 
@@ -11421,11 +11367,27 @@ public class MainActivity extends Activity {
         out.add(tag);
     }
 
-    private void addGroups(ArrayList<JSONObject> list) {
-        if (list.isEmpty()) return;
+    private void addGroups(ArrayList<JSONObject> list,String uid) {
         LinearLayout c = sectionCard(t(R.string.groups), list.size(), true);
 
         ScrollView sv = new ScrollView(this) {
+            private float previousY;
+            @Override public boolean dispatchTouchEvent(MotionEvent event) {
+                int action=event.getActionMasked();
+                float y=event.getY();
+                boolean handled=super.dispatchTouchEvent(event);
+                ViewParent parent=getParent();
+                if(parent!=null){
+                    if(action==MotionEvent.ACTION_DOWN)
+                        parent.requestDisallowInterceptTouchEvent(canScrollVertically(1)||canScrollVertically(-1));
+                    else if(action==MotionEvent.ACTION_MOVE && previousY!=y)
+                        parent.requestDisallowInterceptTouchEvent(canScrollVertically(previousY>y?1:-1));
+                    else if(action==MotionEvent.ACTION_UP || action==MotionEvent.ACTION_CANCEL)
+                        parent.requestDisallowInterceptTouchEvent(false);
+                }
+                previousY=y;
+                return handled;
+            }
             @Override protected void onMeasure(int widthSpec, int heightSpec) {
                 int maxHeight = dp(392);
                 int mode = View.MeasureSpec.getMode(heightSpec);
@@ -11439,21 +11401,59 @@ public class MainActivity extends Activity {
         sv.setScrollbarFadingEnabled(false);
         sv.setScrollBarStyle(View.SCROLLBARS_INSIDE_INSET);
         tintScrollBar(sv);
-        sv.setOnTouchListener((view, event) -> {
-            if (view.canScrollVertically(1) || view.canScrollVertically(-1)) {
-                view.getParent().requestDisallowInterceptTouchEvent(true);
-            }
-            return false;
-        });
-
         LinearLayout inner = new LinearLayout(this);
         inner.setOrientation(LinearLayout.VERTICAL);
         sv.addView(inner, new ScrollView.LayoutParams(-1, -2));
-        c.addView(sv, lp(-1, -2, 0, 0, 0, 0));
+        TextView groupTitle=(TextView)c.getChildAt(0);
+        c.removeView(groupTitle);
+        LinearLayout bar=new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        bar.addView(groupTitle,new LinearLayout.LayoutParams(0,-2,1));
+        c.addView(bar,lp(-1,-2,0,0,0,10));
+        c.addView(sv,lp(-1,-2,0,0,0,0));
+        if(list.isEmpty())inner.addView(centerNote(t(R.string.no_items_found)));
+        for(JSONObject group:list)inner.addView(groupRow(group));
+        if(uid.isEmpty())return;
+        LinearLayout history=collectionContent(c);
+        history.setVisibility(View.GONE);
+        View toggle=uiIconButton("history",t(R.string.past_groups),null);
+        bar.addView(toggle,new LinearLayout.LayoutParams(dp(44),dp(44)));
+        toggle.setOnClickListener(v->{
+            boolean previous=history.getVisibility()!=View.VISIBLE;
+            sv.setVisibility(previous?View.GONE:View.VISIBLE);
+            history.setVisibility(previous?View.VISIBLE:View.GONE);
+            groupTitle.setText(previous?t(R.string.past_groups):t(R.string.groups)+" ("+formatCount(list.size())+")");
+            toggle.setContentDescription(t(previous?R.string.groups:R.string.past_groups));
+            ((ImageView)((FrameLayout)toggle).getChildAt(0)).setImageDrawable(new ToxicIcons(previous?"back":"history",accentTextColor()));
+            if(previous && history.getChildCount()==0)pastGroups(history,uid,1);
+        });
+    }
 
-        for (int i=0; i<list.size(); i++) {
-            inner.addView(groupRow(list.get(i)));
-        }
+    private void pastGroups(LinearLayout host,String id,int page){
+        int token=activeSearchToken;
+        host.removeAllViews();
+        collectionProgress(host);
+        profileRequestsExecutor.execute(()->{
+            try{
+                String url=HabbodexProfilePage.BASE_URL+"/"+enc(id)+"/previous-groups?page="+page+"&limit=6";
+                HabbodexProfilePage data=HabbodexProfilePage.decode(getJsonAny(url),page,6);
+                runOnUiThread(()->{
+                    if(token!=activeSearchToken || !host.isAttachedToWindow())return;
+                    host.removeAllViews();
+                    if(data.items.isEmpty())host.addView(centerNote(t(R.string.no_items_found)));
+                    markHabbodexGroupOwnership(data.items);
+                    for(JSONObject group:data.items)host.addView(groupRow(group));
+                    addCollectionPager(host,page,Math.max(data.nextPage,(data.total+5)/6),data.nextPage>0,
+                        next->pastGroups(host,id,next));
+                });
+            }catch(Exception error){
+                runOnUiThread(()->{
+                    if(token!=activeSearchToken||!host.isAttachedToWindow())return;
+                    host.removeAllViews();
+                    collectionFailure(host,()->pastGroups(host,id,page));
+                });
+            }
+        });
     }
 
     private void addBadgesSection(ProfileResult profile) {
@@ -11466,6 +11466,7 @@ public class MainActivity extends Activity {
         card.addView(title, lp(-1, -2, 0, 0, 0, 12));
 
         Runnable[] draw = new Runnable[1];
+        boolean[] scheduledDefaultLookup = {false};
         Runnable applyFilters = () -> {
             collections.badgeSearch = collections.badgeDraft.trim();
             profile.badgesTabPage = 1;
@@ -11473,10 +11474,11 @@ public class MainActivity extends Activity {
             draw[0].run();
         };
         if (collections.canQuery() || profile.officialOnly) {
-            addCollectionSearch(card, R.string.profile_badge_search_hint, collections.badgeDraft, collections.badgeSearch,
+            EditText field=addCollectionSearch(card, R.string.profile_badge_search_hint, collections.badgeDraft, collections.badgeSearch,
                     value -> collections.badgeDraft = value, term -> {
                         if (!term.equals(collections.badgeSearch)) applyFilters.run();
                     });
+            filterHeader(card,title,field);
         }
         if (collections.canQuery()) {
             LinearLayout choices = new LinearLayout(this);
@@ -11521,8 +11523,17 @@ public class MainActivity extends Activity {
             boolean defaults = collections.badgeSearch.isEmpty()
                     && collections.rarity == HabbodexProfilePage.Rarity.ANY
                     && collections.sort == HabbodexProfilePage.Sort.LATEST;
-            if (collections.canQuery() && (!defaults || !profileSectionsInProgress)) {
+            if (collections.canQuery() && !defaults) {
                 collections.loadFirst(filtered, perPage);
+            } else if (collections.canQuery() && !profileSectionsInProgress && !filtered.loaded
+                    && !filtered.loading && !filtered.failed && !scheduledDefaultLookup[0]) {
+                scheduledDefaultLookup[0] = true;
+                loadNearViewport(card, mainScroll, () -> card.post(() -> {
+                    scheduledDefaultLookup[0] = false;
+                    if (!card.isAttachedToWindow() || !collections.active()) return;
+                    collections.loadFirst(filtered, perPage);
+                    if (filtered.loading) draw[0].run();
+                }));
             }
             if (filtered.loaded) {
                 title.setText(collectionTitle(R.string.badges, filtered.count()));
@@ -11871,20 +11882,14 @@ public class MainActivity extends Activity {
         meta.setGravity(Gravity.CENTER_VERTICAL);
         txt.addView(meta, lp(-1, dp(26), 0, 6, 0, 0));
 
-        int access = GroupMetadata.access(g);
-        if (access != GroupMetadata.UNKNOWN) {
-            String symbol = access == GroupMetadata.OPEN ? "unlock"
-                    : access == GroupMetadata.REQUEST ? "key" : "lock";
-            meta.addView(groupMetadataIcon(symbol, groupAccessTextColor(g), groupAccessLabel(g)),
-                    new LinearLayout.LayoutParams(dp(26), dp(26)));
+        addGroupIcons(meta,g,false);
+        String id=firstText(g,"groupId","id","uniqueId","groupUniqueId","group_id");
+        if(!id.isEmpty()){
+            img.setContentDescription(shownName);
+            img.setOnClickListener(v->openGroup(g,id,shownName));
         }
-        meta.addView(new Space(this), new LinearLayout.LayoutParams(0, 1, 1f));
-        int role = GroupMetadata.role(g);
-        String roleSymbol = role == GroupMetadata.OWNER ? "crown"
-                : role == GroupMetadata.ADMIN ? "shield" : "member";
-        int roleTint = role == GroupMetadata.MEMBER ? themeMutedColor() : accentTextColor();
-        meta.addView(groupMetadataIcon(roleSymbol, roleTint, groupUserRoleLabel(g)),
-                new LinearLayout.LayoutParams(dp(26), dp(26)));
+        String left=firstText(g,"leftAt");
+        if(!left.isEmpty())txt.addView(text(niceDate(left),12,themeMutedColor(),false));
         return row;
     }
 
@@ -12297,7 +12302,11 @@ public class MainActivity extends Activity {
         Boolean online = optBoolNullable(user, "online", "isOnline");
         if (Boolean.TRUE.equals(online)) {
             View dot = new View(this);
-            dot.setBackground(round(Color.rgb(70, 196, 133), dp(999), dialogFillColor(), dp(2)));
+            GradientDrawable circle = new GradientDrawable();
+            circle.setShape(GradientDrawable.OVAL);
+            circle.setColor(Color.rgb(70,196,133));
+            circle.setStroke(dp(2),dialogFillColor());
+            dot.setBackground(circle);
             FrameLayout.LayoutParams dpv = new FrameLayout.LayoutParams(dp(13), dp(13), Gravity.END | Gravity.BOTTOM);
             headWrap.addView(dot, dpv);
         }
@@ -13091,9 +13100,13 @@ public class MainActivity extends Activity {
             return;
         }
         if (habbodexChallengeUrl != null && !habbodexVerificationPageReady) {
-            if (manual) showHabbodexVerification();
-            else if (!habbodexSilentAttempted) startSilentHabbodexVerification();
-            finishOpeningStep(OpeningLoad.Step.AVAILABILITY);
+            if (habbodexVerificationDialog == null) {
+                VerificationPrompt.Action action = verificationPrompt.decide(manual, habbodexSilentAttempted,
+                        habbodexSilentVerification, habbodexVerificationNavigation);
+                if (action == VerificationPrompt.Action.SHOW_EXISTING_PAGE) showHabbodexVerification();
+                else if (action == VerificationPrompt.Action.START_SILENT) startSilentHabbodexVerification();
+            }
+            if(!habbodexSilentVerification)finishOpeningStep(OpeningLoad.Step.AVAILABILITY);
             return;
         }
         if (!manual && habbodexChallengeUrl == null && now < nextHabbodexProbeAtMs) {
@@ -13113,7 +13126,11 @@ public class MainActivity extends Activity {
             boolean available = false;
             try {
                 if (ensureHabbodexWebSession(HABBODEX_WEB_BOOT_TIMEOUT_MS)) {
-                    available = probeHabbodexEndpoints(hotel);
+                    synchronized(habbodexWebSessionLock){
+                        available=validatedBootSession==habbodexWebSessionFuture;
+                        validatedBootSession=null;
+                    }
+                    if(!available)available = probeHabbodexEndpoints(hotel);
                 }
             } catch (InterruptedException cancelled) {
                 Thread.currentThread().interrupt();
@@ -13149,6 +13166,7 @@ public class MainActivity extends Activity {
                 boolean recoveredSilently = habbodexSilentVerification && habbodexAvailable;
                 boolean wasVerifying = habbodexVerificationNavigation;
                 habbodexChallengeUrl = null;
+                verificationPrompt.reset();
                 habbodexSilentVerification = false;
                 habbodexVerificationNavigation = false;
                 habbodexVerificationPageReady = false;
@@ -13279,7 +13297,9 @@ public class MainActivity extends Activity {
 
     private void startSilentHabbodexVerification() {
         String url = habbodexChallengeUrl;
-        if (url == null || habbodexVerificationNavigation || activityDestroyed || !appInForeground) return;
+        if (url == null || habbodexSilentVerification || habbodexVerificationDialog != null
+                || activityDestroyed || !appInForeground) return;
+        verificationPrompt.reset();
         habbodexSilentAttempted = true;
         ensureHabbodexWebViewCreatedOnUiThread();
         if (habbodexWebView == null) {
@@ -13291,7 +13311,7 @@ public class MainActivity extends Activity {
         dismissReconnectNotice();
         attachHabbodexWebViewHidden();
         loadHabbodexWebSession(habbodexWebView, url);
-        uiHandler.postDelayed(habbodexSilentTimeout, HABBODEX_SILENT_VERIFICATION_TIMEOUT_MS);
+        armVerificationTimeout();
         updateReconnectButton();
     }
 
@@ -13300,6 +13320,7 @@ public class MainActivity extends Activity {
         habbodexSilentVerification = false;
         uiHandler.removeCallbacks(habbodexSilentTimeout);
         setHabbodexAvailability(false);
+        finishOpeningStep(OpeningLoad.Step.AVAILABILITY);
         updateReconnectButton();
     }
 
@@ -13352,13 +13373,12 @@ public class MainActivity extends Activity {
 
     private void showHabbodexVerification() {
         String url = habbodexChallengeUrl;
-        if (url == null || habbodexVerificationDialog != null) return;
-        dismissReconnectNotice();
-        ensureHabbodexWebViewCreatedOnUiThread();
+        if (url == null || habbodexVerificationDialog != null || !habbodexVerificationNavigation
+                || habbodexVerificationPageReady || habbodexSilentVerification
+                || !verificationPrompt.manualAvailable() || !appInForeground || isFinishing()) return;
         WebView web = habbodexWebView;
         if (web == null) return;
-        boolean reuseNavigation = habbodexVerificationNavigation;
-        habbodexVerificationNavigation = true;
+        dismissReconnectNotice();
 
         Dialog dialog = new Dialog(this, R.style.AppTheme);
         habbodexVerificationDialog = dialog;
@@ -13405,6 +13425,7 @@ public class MainActivity extends Activity {
         dialog.setOnDismissListener(ignored -> {
             if (habbodexVerificationDialog != dialog) return;
             habbodexVerificationDialog = null;
+            verificationPrompt.reset();
             habbodexVerificationRetry = null;
             habbodexVerificationNavigation = false;
             habbodexVerificationPageReady = false;
@@ -13423,7 +13444,6 @@ public class MainActivity extends Activity {
         });
         showFullScreenDialog(dialog, full);
         applySystemBarsForTheme(dialog.getWindow());
-        if (!reuseNavigation) loadHabbodexWebSession(web, url);
     }
 
     private void ensureHabbodexWebViewCreatedOnUiThread() {
@@ -13464,11 +13484,14 @@ public class MainActivity extends Activity {
             }
 
             @Override public void onPageStarted(WebView view, String url, Bitmap favicon) {
+                if (view != habbodexWebView) return;
                 habbodexWebNavigationFailed = false;
+                verificationPrompt.pageStarted();
                 if (habbodexVerificationPageReady) {
                     habbodexVerificationPageReady = false;
                     cancelHabbodexProbe();
                     invalidateHabbodexWebSession();
+                    armVerificationTimeout();
                     updateReconnectButton();
                 }
             }
@@ -13498,8 +13521,13 @@ public class MainActivity extends Activity {
                     recordHabbodexRateLimit(habbodexResponseHeader(response, "retry-after"));
                     failHabbodexNavigation();
                     finishSilentHabbodexVerification();
+                    return;
                 }
                 if (HabbodexAvailability.isChallenge(habbodexResponseHeader(response, "cf-mitigated"), "")) {
+                    if (habbodexVerificationNavigation) {
+                        verificationPrompt.challengeReceived();
+                        return;
+                    }
                     recordHabbodexChallenge(null, habbodexAccessGeneration);
                     failHabbodexNavigation();
                 } else if (habbodexVerificationNavigation) {
@@ -13519,7 +13547,7 @@ public class MainActivity extends Activity {
         });
 
         attachHabbodexWebViewHidden();
-        if (habbodexChallengeUrl == null) loadHabbodexWebSession(web, "https://habbodex.com/");
+        if (habbodexChallengeUrl == null) loadHabbodexWebSession(web, HabbodexAvailability.FURNI_URL);
     }
 
     private String habbodexResponseHeader(WebResourceResponse response, String name) {
@@ -13558,6 +13586,8 @@ public class MainActivity extends Activity {
         synchronized (habbodexWebSessionLock) {
             habbodexWebSessionFuture = session;
         }
+        if(HabbodexAvailability.FURNI_URL.equals(url))
+            web.getSettings().setCacheMode(WebSettings.LOAD_NO_CACHE);
         web.loadUrl(url);
         if (!habbodexVerificationNavigation) {
             uiHandler.postDelayed(() -> session.complete(false), HABBODEX_WEB_BOOT_TIMEOUT_MS);
@@ -13566,6 +13596,7 @@ public class MainActivity extends Activity {
     }
 
     private void failHabbodexNavigation() {
+        verificationPrompt.reset();
         habbodexWebNavigationFailed = true;
         SettableFuture<Boolean> session = habbodexWebSessionFuture;
         if (session != null) session.complete(false);
@@ -13583,20 +13614,36 @@ public class MainActivity extends Activity {
                     + "if(document.contentType==='text/html'&&(!node||node.tagName!=='PRE'))return false;"
                     + "try{var data=JSON.parse(document.body.textContent);return !!data&&typeof data==='object'&&!data.error;}"
                     + "catch(e){return false;}})();"
-                : "document.title";
+                : "(function(){if(document.readyState==='loading')return null;"
+                    + "return (document.body&&document.body.textContent||'').slice(0,65536);})();";
         view.evaluateJavascript(script, raw -> {
             if (view != habbodexWebView || !url.equals(view.getUrl()) || habbodexWebNavigationFailed
                     || session != habbodexWebSessionFuture || generation != habbodexAccessGeneration) return;
             if (!verifying) {
-                if (HabbodexAvailability.isChallenge("", decodeJavascriptResult(raw))) {
+                if(session.isDone() || "null".equals(raw) || raw==null)return;
+                String body=decodeJavascriptResult(raw);
+                boolean valid=HabbodexAvailability.isBootItem(url,body);
+                if (!valid && (HabbodexAvailability.isChallenge("", view.getTitle())
+                        || HabbodexAvailability.isChallenge("",body))) {
                     recordHabbodexChallenge(null, generation);
                     failHabbodexNavigation();
                 } else {
-                    session.complete(true);
+                    view.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
+                    synchronized(habbodexWebSessionLock){
+                        if(session!=habbodexWebSessionFuture || session.isDone())return;
+                        if(valid && habbodexAvailabilityProbe!=null)validatedBootSession=session;
+                        session.complete(true);
+                    }
                 }
                 return;
             }
-            if (!habbodexVerificationNavigation || !isDirectHabbodexUrl(url) || !"true".equals(raw)) return;
+            if (!habbodexVerificationNavigation || !isDirectHabbodexUrl(url)) return;
+            if (!"true".equals(raw)) {
+                if (HabbodexAvailability.isChallenge("", view.getTitle())) verificationPrompt.challengeReceived();
+                return;
+            }
+            verificationPrompt.reset();
+            view.getSettings().setCacheMode(WebSettings.LOAD_DEFAULT);
             habbodexVerificationPageReady = true;
             synchronized (habbodexWebSessionLock) {
                 if (!session.complete(true)) habbodexWebSessionFuture = SettableFuture.completedFuture(true);
@@ -13620,7 +13667,7 @@ public class MainActivity extends Activity {
                 }
                 SettableFuture<Boolean> session = habbodexWebSessionFuture;
                 if (session.isDone() && !Boolean.TRUE.equals(session.getNow(false))) {
-                    session = loadHabbodexWebSession(habbodexWebView, "https://habbodex.com/");
+                    session = loadHabbodexWebSession(habbodexWebView, HabbodexAvailability.FURNI_URL);
                 }
                 created.complete(session);
             } catch (Exception error) {
@@ -13834,6 +13881,7 @@ public class MainActivity extends Activity {
     }
 
     private void destroyHabbodexWebTransport() {
+        verificationPrompt.reset();
         if (habbodexVerificationDialog != null) habbodexVerificationDialog.dismiss();
         uiHandler.removeCallbacks(habbodexSilentTimeout);
         habbodexSilentVerification = false;
@@ -13943,7 +13991,7 @@ public class MainActivity extends Activity {
         runOnUiThread(() -> Glide.with(MainActivity.this).load(clean).into(view)); 
     }
 
-    private void loadImageNearViewport(ImageView image, View viewport, Runnable load) {
+    private void loadNearViewport(View image, View viewport, Runnable load) {
         if (viewport == null) {
             load.run();
             return;
@@ -14960,14 +15008,13 @@ public class MainActivity extends Activity {
     private void clearProfileCache(Runnable done) {
         profileHistory.clear();
         friendPresence.refreshNow();
-        visualFigureDataCache = null;
-        visualFigureDataLoadedAt = 0L;
+        wardrobeRequests.cancelPending();
+        nextWardrobeUpdate=0;
+        wardrobeCache.clearMemory();
         visualEditorCachedFigure = DEFAULT_VISUAL_FIGURE;
         visualEditorCachedGender = "M";
         visualEditorCachedType = "hd";
         visualEditorCachedDirection = 2;
-        visualItemViewsSessionCache.clear();
-        visualItemRenderLimits.clear();
         jsonResponseCache.clear();
         suggestionResultCache.clear();
         clothingOutfitCache.evictAll();
@@ -15474,7 +15521,8 @@ public class MainActivity extends Activity {
         return "https://www.habbo.com.br/habbo-imaging/avatarimage?figure=" + enc(figure) + "&size=m&direction=" + direction + "&head_direction=" + direction + "&gesture=std&action=std";
     }
 
-    private void showVisualEditorDialog() {
+    private void showVisualEditorDialog() {showVisualEditorDialog("");}
+    private void showVisualEditorDialog(String tryParts) {
         final Dialog dialog = new Dialog(this, R.style.AppTheme);
         PullDispatchFrameLayout full = new PullDispatchFrameLayout(this);
         full.setBackground(makeBg());
@@ -15502,7 +15550,7 @@ public class MainActivity extends Activity {
         LinearLayout nickRow = new LinearLayout(this);
         nickRow.setOrientation(LinearLayout.HORIZONTAL);
         nickRow.setGravity(Gravity.CENTER_VERTICAL);
-        EditText nickInput = new EditText(this);
+        EditText nickInput = themedField();
         nickInput.setTextColor(lightTheme ? Color.rgb(33,33,33) : Color.WHITE);
         nickInput.setHintTextColor(lightTheme ? Color.rgb(125,125,125) : Color.argb(150,255,255,255));
         nickInput.setTextSize(14);
@@ -15546,13 +15594,18 @@ public class MainActivity extends Activity {
         final String[] currentFigure = {visualEditorCachedFigure == null || visualEditorCachedFigure.trim().isEmpty() ? DEFAULT_VISUAL_FIGURE : visualEditorCachedFigure};
         final String[] currentGender = {visualEditorCachedGender == null || visualEditorCachedGender.trim().isEmpty() ? "M" : visualEditorCachedGender};
         final String[] currentType = {"hd"};
+        for(String part:tryParts.split("[.]")){
+            if(part.isEmpty())continue;
+            String slot=part.substring(0,2);
+            currentType[0]=getVisualItemTypeForUiCategory(slot);
+            currentFigure[0]=setFigurePart(currentFigure[0],slot,part);
+        }
         final int[] visualDirection = {visualEditorCachedDirection};
         final Runnable[] refreshAll = new Runnable[1];
-        final JSONObject[] figureDataRef = {visualFigureDataCache};
-        final boolean[] visualInitialContentRendered = {false};
         final boolean[] visualDialogClosed = {false};
-        final Runnable[] finishVisualInitialLoadIfPossible = new Runnable[1];
-        final Runnable[] visualInitialLoadWatchdog = new Runnable[1];
+        final WardrobeItems[] wardrobe = new WardrobeItems[1];
+        final Future<?>[] nickLookup = new Future<?>[1];
+        final int[] nickLookupVersion = {0};
         FrameLayout topBar = new FrameLayout(this);
         topBar.setBackground(makeBg());
         FrameLayout.LayoutParams topBarLp = new FrameLayout.LayoutParams(-1,dp(76),Gravity.TOP);
@@ -15567,6 +15620,8 @@ public class MainActivity extends Activity {
         full.getViewTreeObserver().addOnScrollChangedListener(visualScrollListener);
         dialog.setOnDismissListener(d -> {
             visualDialogClosed[0] = true;
+            if (nickLookup[0] != null) nickLookup[0].cancel(true);
+            wardrobe[0].close();
             uiHandler.removeCallbacks(checkVisualTutorial);
             full.getViewTreeObserver().removeOnScrollChangedListener(visualScrollListener);
             if (tutorialOverlayView != null && tutorialOverlayView.getParent() == full) dismissTutorialOverlay(tutorialOverlayView);
@@ -15599,49 +15654,17 @@ public class MainActivity extends Activity {
         topBar.addView(savedLooksBtn, savedLooksLp);
         savedLooksBtn.setContentDescription(t(R.string.saved_visuals));
         if (Build.VERSION.SDK_INT >= 21) savedLooksBtn.setElevation(dp(18));
-        savedLooksBtn.setOnClickListener(v -> showSavedVisualsDialog(currentFigure, currentGender, currentType, figureDataRef, refreshAll));
+        savedLooksBtn.setOnClickListener(v -> showSavedVisualsDialog(currentFigure, currentGender, currentType, refreshAll));
 
         LinearLayout catTabs = new LinearLayout(this);
         catTabs.setOrientation(LinearLayout.VERTICAL);
         catTabs.setPadding(0, 0, 0, 0);
         wrap.addView(catTabs, lp(-1, dp(110), 0, 0, 0, 12));
 
-        ScrollView itemScroll = new ScrollView(this);
-        itemScroll.setVerticalScrollBarEnabled(true);
-        itemScroll.setScrollbarFadingEnabled(false);
-        itemScroll.setNestedScrollingEnabled(true);
-        itemScroll.setOnTouchListener((v, event) -> {
-            ViewParent parent = v.getParent();
-            if (parent != null) {
-                if (event.getAction() == MotionEvent.ACTION_DOWN || event.getAction() == MotionEvent.ACTION_MOVE) {
-                    parent.requestDisallowInterceptTouchEvent(true);
-                } else if (event.getAction() == MotionEvent.ACTION_UP || event.getAction() == MotionEvent.ACTION_CANCEL) {
-                    parent.requestDisallowInterceptTouchEvent(false);
-                }
-            }
-            return false;
-        });
-        tintScrollBar(itemScroll);
-        LinearLayout itemsArea = new LinearLayout(this);
-        itemsArea.setOrientation(LinearLayout.VERTICAL);
-        itemScroll.addView(itemsArea, new ScrollView.LayoutParams(-1, -2));
-        itemScroll.setBackground(round(Color.argb(lightTheme ? 18 : 44, 0, 0, 0), dp(20), Color.argb(lightTheme ? 30 : 35, 255,255,255), 1));
-
         FrameLayout visualItemsHost = new FrameLayout(this);
-        visualItemsHost.setBackgroundColor(Color.TRANSPARENT);
-        visualItemsHost.addView(itemScroll, new FrameLayout.LayoutParams(-1, -1));
-        View visualFigureLoader = visualFigureDataLoadingView();
-        visualItemsHost.addView(visualFigureLoader, new FrameLayout.LayoutParams(-1, -1));
+        visualItemsHost.setBackground(round(Color.argb(lightTheme ? 18 : 44, 0, 0, 0), dp(20),
+                Color.argb(lightTheme ? 30 : 35, 255, 255, 255), 1));
         wrap.addView(visualItemsHost, lp(-1, dp(310), 0, 0, 0, 10));
-
-        final Runnable showVisualFigureLoader = () -> {
-            itemScroll.setVisibility(View.INVISIBLE);
-            visualFigureLoader.setVisibility(View.VISIBLE);
-        };
-        final Runnable hideVisualFigureLoader = () -> {
-            visualFigureLoader.setVisibility(View.GONE);
-            itemScroll.setVisibility(View.VISIBLE);
-        };
 
         LinearLayout colorPanel = new LinearLayout(this);
         colorPanel.setOrientation(LinearLayout.VERTICAL);
@@ -15651,15 +15674,24 @@ public class MainActivity extends Activity {
         bindColorPanelTouchLock(colorPanel);
         wrap.addView(colorPanel, lp(-1, -2, 0, 6, 0, 8));
 
+        final String[] shownAvatar = {""};
         Runnable updatePreview = () -> {
-            visualEditorCachedFigure = currentFigure[0];
-            visualEditorCachedGender = currentGender[0];
-            visualEditorCachedType = currentType[0];
-            visualEditorCachedDirection = visualDirection[0];
-            saveVisualEditorState();
-            loadAvatarImageKeepingCurrent(preview, avatarFull(currentFigure[0], visualDirection[0]));
+            if (!currentFigure[0].equals(visualEditorCachedFigure)
+                    || !currentGender[0].equals(visualEditorCachedGender)
+                    || !currentType[0].equals(visualEditorCachedType)
+                    || visualDirection[0] != visualEditorCachedDirection) {
+                visualEditorCachedFigure = currentFigure[0];
+                visualEditorCachedGender = currentGender[0];
+                visualEditorCachedType = currentType[0];
+                visualEditorCachedDirection = visualDirection[0];
+                saveVisualEditorState();
+            }
+            String url = avatarFull(currentFigure[0], visualDirection[0]);
+            if (!url.equals(shownAvatar[0])) {
+                shownAvatar[0] = url;
+                loadAvatarImageKeepingCurrent(preview, url);
+            }
         };
-        updatePreview.run();
 
         final float[] visualSwipeStartX = {0f};
         final float[] visualSwipeStartY = {0f};
@@ -15695,40 +15727,16 @@ public class MainActivity extends Activity {
             return true;
         });
 
+        wardrobe[0] = new WardrobeItems(visualItemsHost, colorPanel, currentFigure, currentGender,
+                currentType, updatePreview, () -> refreshAll[0].run());
+
         refreshAll[0] = () -> {
-            currentGender[0] = detectVisualGenderFromFigure(currentFigure[0], figureDataRef[0], currentGender[0]);
-            JSONObject currentData = figureDataRef[0];
-            String activeItemType = getVisualItemTypeForUiCategory(currentType[0]);
-            if (currentData != null && visualCategory(currentData, activeItemType) != null) {
-                hideVisualFigureLoader.run();
-                colorPanel.setVisibility(View.VISIBLE);
-            }
-            renderVisualCategories(catTabs, currentType, currentGender, currentFigure, currentData, refreshAll[0]);
-            renderVisualItems(itemsArea, colorPanel, currentFigure, currentGender, currentType, currentData, updatePreview);
+            if (visualDialogClosed[0]) return;
+            currentGender[0] = detectVisualGenderFromFigure(currentFigure[0], currentGender[0]);
+            renderVisualCategories(catTabs, currentType, currentGender, currentFigure, refreshAll[0]);
+            wardrobe[0].show();
             updatePreview.run();
             scheduleVisualTutorial.run();
-        };
-
-        finishVisualInitialLoadIfPossible[0] = () -> {
-            if (visualInitialContentRendered[0] || visualDialogClosed[0]) return;
-            JSONObject availableData = figureDataRef[0] != null ? figureDataRef[0] : visualFigureDataCache;
-            if (availableData == null) return;
-            String requestedType = getVisualItemTypeForUiCategory(currentType[0]);
-            boolean hasRequestedCategory = visualCategory(availableData, requestedType) != null;
-            boolean hasAnyCategory = countVisualLoadedCategories(availableData) > 0;
-            if (!hasRequestedCategory && !hasAnyCategory) return;
-            figureDataRef[0] = availableData;
-            visualInitialContentRendered[0] = true;
-            hideVisualFigureLoader.run();
-            refreshAll[0].run();
-        };
-
-        visualInitialLoadWatchdog[0] = () -> {
-            if (visualInitialContentRendered[0] || visualDialogClosed[0]) return;
-            finishVisualInitialLoadIfPossible[0].run();
-            if (!visualInitialContentRendered[0] && !visualDialogClosed[0]) {
-                uiHandler.postDelayed(visualInitialLoadWatchdog[0], 250L);
-            }
         };
 
         loadNick.setOnClickListener(v -> {
@@ -15743,7 +15751,9 @@ public class MainActivity extends Activity {
                 return;
             }
             loadNick.setText("...");
-            executor.submit(() -> {
+            int lookupVersion = ++nickLookupVersion[0];
+            if (nickLookup[0] != null) nickLookup[0].cancel(true);
+            nickLookup[0] = executor.submit(() -> {
                 try {
                     JSONObject p = validProfileObject(tryJson(habboApiUrl("/api/public/users?name=" + enc(nick))));
                     String fig = firstText(p, "figureString", "figure");
@@ -15759,19 +15769,19 @@ public class MainActivity extends Activity {
                     final String f = fig;
                     final String gender = g;
                     runOnUiThread(() -> {
+                        if (visualDialogClosed[0] || lookupVersion != nickLookupVersion[0]) return;
                         loadNick.setText(t(R.string.search_button));
                         if (f == null || f.trim().isEmpty()) {
                             toast(t(R.string.not_found_simple));
                             return;
                         }
                         currentFigure[0] = f.trim();
-                        currentGender[0] = detectVisualGenderFromFigure(currentFigure[0], figureDataRef[0], normalizeVisualGender(gender, currentGender[0]));
-                        visualItemViewsSessionCache.clear();
-        visualItemRenderLimits.clear();
+                        currentGender[0] = detectVisualGenderFromFigure(f, normalizeVisualGender(gender, currentGender[0]));
                         refreshAll[0].run();
                     });
                 } catch(Exception e) {
                     runOnUiThread(() -> {
+                        if (visualDialogClosed[0] || lookupVersion != nickLookupVersion[0]) return;
                         loadNick.setText(t(R.string.search_button));
                         toast(t(R.string.cannot_load_visuals));
                     });
@@ -15779,31 +15789,7 @@ public class MainActivity extends Activity {
             });
         });
 
-        if (figureDataRef[0] == null || countVisualLoadedCategories(figureDataRef[0]) == 0) {
-            itemsArea.removeAllViews();
-            showVisualFigureLoader.run();
-            uiHandler.postDelayed(visualInitialLoadWatchdog[0], 250L);
-            loadVisualFigureData(data -> {
-                figureDataRef[0] = data;
-                if (!visualInitialContentRendered[0]) {
-                    visualInitialContentRendered[0] = true;
-                }
-                hideVisualFigureLoader.run();
-                refreshAll[0].run();
-            }, () -> {
-                finishVisualInitialLoadIfPossible[0].run();
-                if (!visualInitialContentRendered[0]) {
-                    hideVisualFigureLoader.run();
-                    itemsArea.removeAllViews();
-                    itemsArea.addView(centerNote(t(R.string.cannot_load_visuals)));
-                }
-            });
-        } else {
-            visualInitialContentRendered[0] = true;
-            hideVisualFigureLoader.run();
-            refreshAll[0].run();
-        }
-
+        refreshAll[0].run();
         showFullScreenDialog(dialog, full);
     }
 
@@ -15869,13 +15855,13 @@ public class MainActivity extends Activity {
             toast(tr(R.string.visual_saved_limit, MAX_SAVED_VISUALS));
             return;
         }
-        String detectedGender = detectVisualGenderFromFigure(cleanFigure, visualFigureDataCache, normalizeVisualGender(gender, "M"));
+        String detectedGender = detectVisualGenderFromFigure(cleanFigure, gender);
         looks.add(0, new SavedVisualLook(cleanFigure, detectedGender));
         saveSavedVisualLooks(looks);
         toast(t(R.string.visual_saved));
     }
 
-    private void showSavedVisualsDialog(final String[] currentFigure, final String[] currentGender, final String[] currentType, final JSONObject[] figureDataRef, final Runnable[] refreshAll) {
+    private void showSavedVisualsDialog(final String[] currentFigure, final String[] currentGender, final String[] currentType, final Runnable[] refreshAll) {
         final Dialog savedDialog = new Dialog(this);
         LinearLayout rootDialog = new LinearLayout(this);
         rootDialog.setOrientation(LinearLayout.VERTICAL);
@@ -15943,28 +15929,11 @@ public class MainActivity extends Activity {
                 row.addView(remove, rp);
 
                 row.setOnClickListener(v -> {
-                    Runnable applyLook = () -> {
-                        if (currentFigure != null && currentFigure.length > 0) currentFigure[0] = look.figure;
-                        if (currentGender != null && currentGender.length > 0) {
-                            JSONObject data = figureDataRef == null ? null : figureDataRef[0];
-                            String selectedGenderFallback = normalizeVisualGender(currentGender[0], "M");
-                            currentGender[0] = detectVisualGenderFromFigure(look.figure, data, selectedGenderFallback);
-                        }
-                        if (currentType != null && currentType.length > 0) currentType[0] = "hd";
-                        visualItemViewsSessionCache.clear();
-        visualItemRenderLimits.clear();
-                        try { savedDialog.dismiss(); } catch(Exception ignored) {}
-                        if (refreshAll != null && refreshAll.length > 0 && refreshAll[0] != null) refreshAll[0].run();
-                    };
-                    if ((figureDataRef == null || figureDataRef[0] == null) && visualFigureDataCache == null) {
-                        loadVisualFigureData(data -> {
-                            if (figureDataRef != null) figureDataRef[0] = data;
-                            applyLook.run();
-                        }, applyLook);
-                    } else {
-                        if (figureDataRef != null && figureDataRef[0] == null) figureDataRef[0] = visualFigureDataCache;
-                        applyLook.run();
-                    }
+                    currentFigure[0] = look.figure;
+                    currentGender[0] = detectVisualGenderFromFigure(look.figure, look.gender);
+                    currentType[0] = "hd";
+                    savedDialog.dismiss();
+                    refreshAll[0].run();
                 });
 
                 remove.setOnClickListener(v -> {
@@ -16007,534 +15976,65 @@ public class MainActivity extends Activity {
         return new File(getFilesDir(), VISUAL_FIGUREDATA_DISK_CACHE_FILE);
     }
 
-    private JSONObject readVisualFigureDataDiskCache(boolean requireFresh) {
-        File file = visualFigureDataDiskCacheFile();
-        try {
-            if (file == null || !file.exists() || file.length() <= 0L) return null;
-            long age = System.currentTimeMillis() - Math.max(0L, file.lastModified());
-            if (requireFresh && age > VISUAL_FIGUREDATA_CACHE_TTL_MS) return null;
-            StringBuilder sb = new StringBuilder((int)Math.min(file.length(), 1024L * 1024L));
-            BufferedReader br = new BufferedReader(new InputStreamReader(new FileInputStream(file), "UTF-8"), 32768);
-            try {
-                char[] buf = new char[32768];
-                int n;
-                while ((n = br.read(buf)) > 0) sb.append(buf, 0, n);
-            } finally {
-                try { br.close(); } catch(Exception ignored) {}
-            }
-            JSONObject data = new JSONObject(sb.toString());
-            return hasVisualPreloadedCategories(data) ? data : null;
-        } catch(Exception ignored) {
-            return null;
-        }
-    }
-
-    private void writeVisualFigureDataDiskCache(JSONObject data) {
-        if (data == null || !hasVisualPreloadedCategories(data)) return;
-        try {
-            File file = visualFigureDataDiskCacheFile();
-            File tmp = new File(file.getParentFile(), VISUAL_FIGUREDATA_DISK_CACHE_FILE + ".tmp");
-            FileOutputStream fos = new FileOutputStream(tmp, false);
-            OutputStreamWriter writer = new OutputStreamWriter(fos, "UTF-8");
-            try {
-                writer.write(data.toString());
-                writer.flush();
-                try { fos.getFD().sync(); } catch(Exception ignored) {}
-            } finally {
-                try { writer.close(); } catch(Exception ignored) {}
-            }
-            if (file.exists()) {
-                try { file.delete(); } catch(Exception ignored) {}
-            }
-            if (!tmp.renameTo(file)) {
-                FileInputStream in = new FileInputStream(tmp);
-                FileOutputStream out = new FileOutputStream(file, false);
-                try {
-                    byte[] buf = new byte[32768];
-                    int n;
-                    while ((n = in.read(buf)) > 0) out.write(buf, 0, n);
-                    out.flush();
-                    try { out.getFD().sync(); } catch(Exception ignored) {}
-                } finally {
-                    try { in.close(); } catch(Exception ignored) {}
-                    try { out.close(); } catch(Exception ignored) {}
-                    try { tmp.delete(); } catch(Exception ignored) {}
-                }
-            }
-            try { file.setLastModified(System.currentTimeMillis()); } catch(Exception ignored) {}
-        } catch(Exception ignored) {}
-    }
-
-    private void loadVisualFigureData(final VisualDataCallback ok, final Runnable fail) {
-        if (visualFigureDataCache != null && System.currentTimeMillis() - visualFigureDataLoadedAt < 86400000L && hasVisualPreloadedCategories(visualFigureDataCache)) {
-            if (ok != null) ok.onLoaded(visualFigureDataCache);
-            return;
-        }
-
-        final JSONObject data = visualFigureDataCache != null ? visualFigureDataCache : createVisualFigureDataShell();
-        visualFigureDataCache = data;
-        visualFigureDataLoadedAt = System.currentTimeMillis();
-
-        // Mesmo usando a base pronta do site, não transforme o JSON inteiro em JSONObject no Android.
-        // Isso é o que causava demora/travamento após limpar cache. Extraímos as categorias por streaming
-        // diretamente de https://atoxic.com.br/cache/figuredata-ui.json, igual ao fluxo rápido da v14.
-        loadAllVisualCategoriesInto(data, () -> {
-            if (ok != null) ok.onLoaded(data);
-        }, () -> {
-            if (visualCategory(data, "hd") != null || countVisualLoadedCategories(data) > 0) {
-                if (ok != null) ok.onLoaded(data);
-            } else if (fail != null) {
-                fail.run();
-            }
-        });
-    }
-
-    private boolean hasVisualPreloadedCategories(JSONObject data) {
-        try {
-            if (data == null) return false;
-            for (String type : VISUAL_PRELOAD_TYPES) {
-                if (visualCategory(data, type) == null) return false;
-            }
-            return true;
-        } catch(Exception ignored) {
-            return false;
-        }
-    }
-
-    private int countVisualLoadedCategories(JSONObject data) {
-        try {
-            JSONObject cats = data == null ? null : data.optJSONObject("categories");
-            return cats == null ? 0 : cats.length();
-        } catch(Exception ignored) {
-            return 0;
-        }
-    }
-
-    private void loadAllVisualCategoriesInto(final JSONObject data, final Runnable ok, final Runnable fail) {
-        executor.submit(() -> {
-            int loaded = 0;
-            int failed = 0;
-            try {
-                for (String type : VISUAL_PRELOAD_TYPES) {
-                    if (type == null || type.trim().isEmpty()) continue;
-                    if (visualCategory(data, type) != null) {
-                        loaded++;
-                        continue;
-                    }
-                    try {
-                        JSONObject category = loadVisualCategoryFromServer(type);
-                        if (category == null || category.optJSONArray("items") == null) throw new RuntimeException("invalid category");
-                        synchronized (data) {
-                            JSONObject cats = data.optJSONObject("categories");
-                            if (cats == null) {
-                                cats = new JSONObject();
-                                data.put("categories", cats);
-                            }
-                            cats.put(type, category);
-                        }
-                        loaded++;
-                    } catch(Exception e) {
-                        failed++;
-                    }
-                }
-                visualFigureDataCache = data;
-                visualFigureDataLoadedAt = System.currentTimeMillis();
-                final int finalLoaded = loaded;
-                runOnUiThread(() -> {
-                    if (finalLoaded > 0) {
-                        if (ok != null) ok.run();
-                    } else {
-                        if (fail != null) fail.run();
-                    }
-                });
-            } catch(Exception e) {
-                runOnUiThread(() -> {
-                    if (countVisualLoadedCategories(data) > 0) {
-                        if (ok != null) ok.run();
-                    } else {
-                        if (fail != null) fail.run();
-                    }
-                });
-            }
-        });
-    }
-
-    private JSONObject createVisualFigureDataShell() {
-        JSONObject data = new JSONObject();
-        try {
-            data.put("ok", true);
-            data.put("categories", new JSONObject());
-        } catch(Exception ignored) {}
-        return data;
-    }
-
-    private void loadVisualCategoryDataInto(final JSONObject data, final String rawType, final Runnable ok, final Runnable fail) {
-        final String type = rawType == null ? "" : rawType.trim();
-        if (type.isEmpty()) {
-            if (fail != null) runOnUiThread(fail);
-            return;
-        }
-
-        try {
-            if (visualCategory(data, type) != null) {
-                if (ok != null) runOnUiThread(ok);
-                return;
-            }
-        } catch(Exception ignored) {}
-
-        final String loadingKey = currentHotelKey + ":" + type;
-        if (!visualCategoryLoading.add(loadingKey)) {
-            waitForVisualCategoryLoaded(data, type, loadingKey, ok, fail, System.currentTimeMillis());
-            return;
-        }
-
-        executor.submit(() -> {
-            try {
-                JSONObject category = loadVisualCategoryFromServer(type);
-                if (category == null || category.optJSONArray("items") == null) throw new RuntimeException("invalid category");
-                synchronized (data) {
-                    JSONObject cats = data.optJSONObject("categories");
-                    if (cats == null) {
-                        cats = new JSONObject();
-                        data.put("categories", cats);
-                    }
-                    cats.put(type, category);
-                }
-                visualFigureDataCache = data;
-                visualFigureDataLoadedAt = System.currentTimeMillis();
-                runOnUiThread(() -> { if (ok != null) ok.run(); });
-            } catch(Exception e) {
-                runOnUiThread(() -> { if (fail != null) fail.run(); });
-            } finally {
-                visualCategoryLoading.remove(loadingKey);
-            }
-        });
-    }
-
-    private void waitForVisualCategoryLoaded(final JSONObject data, final String type, final String loadingKey, final Runnable ok, final Runnable fail, final long startedAt) {
-        uiHandler.postDelayed(() -> {
-            try {
-                if (visualCategory(data, type) != null) {
-                    if (ok != null) ok.run();
+    private void refreshWardrobeIndex() {
+        long now=SystemClock.elapsedRealtime();
+        if(now<nextWardrobeUpdate || (wardrobeUpdate!=null && !wardrobeUpdate.isDone()))return;
+        nextWardrobeUpdate=now+TimeUnit.MINUTES.toMillis(10);
+        wardrobeUpdate=wardrobeRequests.submit(()->{
+            android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_BACKGROUND);
+            HttpURLConnection connection=null;
+            try{
+                File marker=new File(getCacheDir(),"wardrobe_index_v2/updated");
+                long age=System.currentTimeMillis()-marker.lastModified();
+                if(age>=0 && age<TimeUnit.DAYS.toMillis(1))return;
+                connection=openVisualJson(VISUAL_FIGUREDATA_CACHE_URL,8000,30000);
+                ProfileTaskScope.trackConnection(connection);
+                if(marker.exists())connection.setIfModifiedSince(marker.lastModified());
+                int response=connection.getResponseCode();
+                if(response==304 && marker.exists()){
+                    marker.setLastModified(System.currentTimeMillis());
                     return;
                 }
-            } catch(Exception ignored) {}
-
-            boolean stillLoading = visualCategoryLoading.contains(loadingKey);
-            if (!stillLoading || System.currentTimeMillis() - startedAt > 18000L) {
-                if (fail != null) fail.run();
-                return;
+                if(response!=200)return;
+                try(BufferedReader reader=new BufferedReader(new InputStreamReader(connection.getInputStream(),"UTF-8"),32768)){
+                    // Avoid downloading the bundled snapshot again on first launch.
+                    reader.mark(1024);
+                    char[] prefix=new char[512];
+                    int count=reader.read(prefix);
+                    reader.reset();
+                    if(count>0 && new String(prefix,0,count).contains("2026-12-12T06:00:24+00:00")){
+                        marker.getParentFile().mkdirs();
+                    }else{
+                        WardrobeIndex.split(reader,wardrobeCache::write);
+                    }
+                }
+                if(!ProfileTaskScope.isRequestCancelled()){
+                    marker.createNewFile();
+                    marker.setLastModified(System.currentTimeMillis());
+                    wardrobeCache.clearMemory();
+                }
+            }catch(Exception e){
+                if(!ProfileTaskScope.isRequestCancelled())AppDiagnostics.failure("wardrobe_index",e);
+            }finally{
+                if(connection!=null){
+                    ProfileTaskScope.releaseConnection(connection);
+                    connection.disconnect();
+                }
+                android.os.Process.setThreadPriority(android.os.Process.THREAD_PRIORITY_DEFAULT);
             }
-            waitForVisualCategoryLoaded(data, type, loadingKey, ok, fail, startedAt);
-        }, 300L);
+        });
     }
 
-    private JSONObject loadVisualCategoryFromServer(String type) throws Exception {
-        String encType = URLEncoder.encode(type, "UTF-8");
-
-        // Primeiro tenta endpoints pequenos/específicos. Se o servidor ignorar o parâmetro
-        // e devolver o figuredata inteiro, o leitor limitado interrompe antes de pesar a memória.
-        String[] directUrls = new String[] {
-            VISUAL_FIGUREDATA_URL + "&category=" + encType,
-            VISUAL_FIGUREDATA_URL + "&type=" + encType
-        };
-
-        for (String url : directUrls) {
-            try {
-                String body = getTextLimited(url, 10000, 16000, 4_000_000);
-                JSONObject cat = parseVisualCategoryResponse(body, type);
-                if (cat != null && cat.optJSONArray("items") != null) return cat;
-            } catch(Exception ignored) {}
-        }
-
-        // Depois usa exatamente a base que o site /visuais usa, mas extraindo por streaming.
-        // Isso evita transformar um JSON de dezenas de MB em JSONObject no Samsung A10s.
-        String[] fullUrls = new String[] {
-            VISUAL_FIGUREDATA_CACHE_URL,
-            VISUAL_FIGUREDATA_URL
-        };
-
-        for (String url : fullUrls) {
-            try {
-                String categoryText = getVisualCategoryObjectTextFromUrl(url, type, 10000, isLowMemoryVisualDevice() ? 26000 : 42000);
-                if (categoryText != null && !categoryText.trim().isEmpty()) {
-                    JSONObject category = new JSONObject(categoryText);
-                    if (category.optJSONArray("items") != null) return category;
-                }
-            } catch(Exception ignored) {}
-        }
-
-        throw new IOException("visual category not found: " + type);
+    private HttpURLConnection openVisualJson(String url, int connectTimeoutMs, int readTimeoutMs) throws IOException {
+        HttpURLConnection connection = (HttpURLConnection) new URL(url).openConnection();
+        connection.setConnectTimeout(connectTimeoutMs);
+        connection.setReadTimeout(readTimeoutMs);
+        connection.setRequestProperty("Accept", "application/json, text/plain, */*");
+        connection.setRequestProperty("User-Agent", "ToxicSearchTool/1.0 Android");
+        return connection;
     }
 
-    private JSONObject parseVisualCategoryResponse(String body, String type) throws Exception {
-        if (body == null || body.trim().isEmpty()) return null;
-        String clean = body.trim();
-        JSONObject parsed = new JSONObject(clean);
-        JSONObject cat = visualCategory(parsed, type);
-        if (cat != null && cat.optJSONArray("items") != null) return cat;
-        JSONObject data = parsed.optJSONObject("data");
-        if (data != null) {
-            cat = visualCategory(data, type);
-            if (cat != null && cat.optJSONArray("items") != null) return cat;
-            if (data.optJSONArray("items") != null) return data;
-        }
-        if (parsed.optJSONArray("items") != null) return parsed;
-        return null;
-    }
-
-    private String getTextLimited(String u, int connectTimeoutMs, int readTimeoutMs, int maxBytes) throws Exception {
-        HttpURLConnection c = (HttpURLConnection)new URL(u).openConnection();
-        c.setConnectTimeout(connectTimeoutMs);
-        c.setReadTimeout(readTimeoutMs);
-        c.setRequestProperty("Accept", "application/json, text/plain, */*");
-        c.setRequestProperty("User-Agent", "ToxicSearchTool/1.0 Android");
-        int code = c.getResponseCode();
-        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-        if (code < 200 || code >= 300 || is == null) throw new IOException("HTTP " + code);
-        ByteArrayOutputStream out = new ByteArrayOutputStream(Math.min(maxBytes, 262144));
-        byte[] buf = new byte[8192];
-        int n;
-        int total = 0;
-        while ((n = is.read(buf)) > 0) {
-            total += n;
-            if (total > maxBytes) throw new IOException("visual response too large");
-            out.write(buf, 0, n);
-        }
-        String body = out.toString("UTF-8");
-        if (body.trim().isEmpty()) throw new IOException("empty visual response");
-        return body;
-    }
-
-    private String getVisualCategoryObjectTextFromUrl(String u, String categoryKey, int connectTimeoutMs, int readTimeoutMs) throws Exception {
-        HttpURLConnection c = (HttpURLConnection)new URL(u).openConnection();
-        c.setConnectTimeout(connectTimeoutMs);
-        c.setReadTimeout(readTimeoutMs);
-        c.setRequestProperty("Accept", "application/json, text/plain, */*");
-        c.setRequestProperty("User-Agent", "ToxicSearchTool/1.0 Android");
-        int code = c.getResponseCode();
-        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-        if (code < 200 || code >= 300 || is == null) throw new IOException("HTTP " + code);
-        try {
-            return extractVisualCategoryObjectTextStreaming(is, categoryKey);
-        } finally {
-            try { is.close(); } catch(Exception ignored) {}
-        }
-    }
-
-    private String extractVisualCategoryObjectTextStreaming(InputStream is, String categoryKey) throws Exception {
-        if (is == null || categoryKey == null || categoryKey.trim().isEmpty()) return null;
-        final String categoriesPattern = "\"categories\"";
-        final String categoryPattern = "\"" + categoryKey + "\"";
-        Reader reader = new BufferedReader(new InputStreamReader(is, "UTF-8"), 32768);
-        char[] buf = new char[8192];
-        int phase = 0; // 0=procura categories, 1=procura key, 2=apos key, 3=apos dois-pontos, 4=captura objeto
-        int match = 0;
-        int depth = 0;
-        boolean inString = false;
-        boolean esc = false;
-        StringBuilder out = null;
-        int n;
-        while ((n = reader.read(buf)) > 0) {
-            for (int i = 0; i < n; i++) {
-                char ch = buf[i];
-                if (phase == 0) {
-                    if (ch == categoriesPattern.charAt(match)) {
-                        match++;
-                        if (match == categoriesPattern.length()) {
-                            phase = 1;
-                            match = 0;
-                        }
-                    } else {
-                        match = (ch == categoriesPattern.charAt(0)) ? 1 : 0;
-                    }
-                    continue;
-                }
-
-                if (phase == 1) {
-                    if (ch == categoryPattern.charAt(match)) {
-                        match++;
-                        if (match == categoryPattern.length()) {
-                            phase = 2;
-                            match = 0;
-                        }
-                    } else {
-                        match = (ch == categoryPattern.charAt(0)) ? 1 : 0;
-                    }
-                    continue;
-                }
-
-                if (phase == 2) {
-                    if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') continue;
-                    if (ch == ':') {
-                        phase = 3;
-                    } else {
-                        phase = 1;
-                        match = 0;
-                    }
-                    continue;
-                }
-
-                if (phase == 3) {
-                    if (ch == ' ' || ch == '\n' || ch == '\r' || ch == '\t') continue;
-                    if (ch == '{') {
-                        phase = 4;
-                        out = new StringBuilder(262144);
-                        out.append(ch);
-                        depth = 1;
-                        inString = false;
-                        esc = false;
-                    } else {
-                        phase = 1;
-                        match = 0;
-                    }
-                    continue;
-                }
-
-                if (phase == 4) {
-                    out.append(ch);
-                    if (inString) {
-                        if (esc) { esc = false; continue; }
-                        if (ch == '\\') { esc = true; continue; }
-                        if (ch == '"') inString = false;
-                        continue;
-                    }
-                    if (ch == '"') { inString = true; continue; }
-                    if (ch == '{') depth++;
-                    else if (ch == '}') {
-                        depth--;
-                        if (depth == 0) return out.toString();
-                    }
-                }
-            }
-        }
-        return null;
-    }
-
-    private String getText(String u, int connectTimeoutMs, int readTimeoutMs) throws Exception {
-        HttpURLConnection c = (HttpURLConnection)new URL(u).openConnection();
-        c.setConnectTimeout(connectTimeoutMs);
-        c.setReadTimeout(readTimeoutMs);
-        c.setRequestProperty("Accept", "application/json, text/plain, */*");
-        c.setRequestProperty("User-Agent", "ToxicSearchTool/1.0 Android");
-        int code = c.getResponseCode();
-        InputStream is = code >= 200 && code < 300 ? c.getInputStream() : c.getErrorStream();
-        String body = readAll(is);
-        if (code < 200 || code >= 300 || body == null || body.trim().isEmpty()) throw new IOException("HTTP " + code);
-        return body;
-    }
-
-    private String extractVisualCategoryObjectText(String json, String categoryKey) {
-        if (json == null || categoryKey == null || categoryKey.trim().isEmpty()) return null;
-        int catKey = json.indexOf("\"categories\"");
-        if (catKey < 0) return null;
-        int catObjStart = json.indexOf('{', catKey);
-        if (catObjStart < 0) return null;
-
-        int i = catObjStart + 1;
-        int len = json.length();
-        while (i < len) {
-            i = skipJsonWhitespaceAndCommas(json, i);
-            if (i >= len || json.charAt(i) == '}') return null;
-            if (json.charAt(i) != '"') { i++; continue; }
-            int keyEnd = findJsonStringEnd(json, i);
-            if (keyEnd < 0) return null;
-            String key = json.substring(i + 1, keyEnd);
-            i = skipJsonWhitespace(json, keyEnd + 1);
-            if (i >= len || json.charAt(i) != ':') return null;
-            i = skipJsonWhitespace(json, i + 1);
-            if (i >= len) return null;
-
-            if (categoryKey.equals(key) && json.charAt(i) == '{') {
-                int end = findJsonBalancedEnd(json, i);
-                if (end > i) return json.substring(i, end + 1);
-                return null;
-            }
-
-            int valueEnd = skipJsonValue(json, i);
-            if (valueEnd <= i) i++; else i = valueEnd;
-        }
-        return null;
-    }
-
-    private int skipJsonWhitespaceAndCommas(String s, int i) {
-        while (i < s.length()) {
-            char c = s.charAt(i);
-            if (c == ',' || c == ' ' || c == '\n' || c == '\r' || c == '\t') i++;
-            else break;
-        }
-        return i;
-    }
-
-    private int skipJsonWhitespace(String s, int i) {
-        while (i < s.length()) {
-            char c = s.charAt(i);
-            if (c == ' ' || c == '\n' || c == '\r' || c == '\t') i++;
-            else break;
-        }
-        return i;
-    }
-
-    private int findJsonStringEnd(String s, int quoteStart) {
-        boolean esc = false;
-        for (int i = quoteStart + 1; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (esc) { esc = false; continue; }
-            if (c == '\\') { esc = true; continue; }
-            if (c == '"') return i;
-        }
-        return -1;
-    }
-
-    private int findJsonBalancedEnd(String s, int start) {
-        char open = s.charAt(start);
-        char close = open == '{' ? '}' : ']';
-        int depth = 0;
-        boolean inString = false;
-        boolean esc = false;
-        for (int i = start; i < s.length(); i++) {
-            char c = s.charAt(i);
-            if (inString) {
-                if (esc) { esc = false; continue; }
-                if (c == '\\') { esc = true; continue; }
-                if (c == '"') inString = false;
-                continue;
-            }
-            if (c == '"') { inString = true; continue; }
-            if (c == open) depth++;
-            else if (c == close) {
-                depth--;
-                if (depth == 0) return i;
-            }
-        }
-        return -1;
-    }
-
-    private int skipJsonValue(String s, int start) {
-        if (start >= s.length()) return start;
-        char c = s.charAt(start);
-        if (c == '{' || c == '[') {
-            int end = findJsonBalancedEnd(s, start);
-            return end < 0 ? s.length() : end + 1;
-        }
-        if (c == '"') {
-            int end = findJsonStringEnd(s, start);
-            return end < 0 ? s.length() : end + 1;
-        }
-        int i = start;
-        while (i < s.length()) {
-            c = s.charAt(i);
-            if (c == ',' || c == '}') break;
-            i++;
-        }
-        return i;
-    }
-
-    private interface VisualDataCallback {
-        void onLoaded(JSONObject data);
-    }
-
-    private void renderVisualCategories(LinearLayout tabs, String[] currentType, String[] currentGender, String[] currentFigure, JSONObject data, Runnable refresh) {
+    private void renderVisualCategories(LinearLayout tabs, String[] currentType, String[] currentGender, String[] currentFigure, Runnable refresh) {
         if (tabs == null) return;
         tabs.removeAllViews();
 
@@ -16559,7 +16059,7 @@ public class MainActivity extends Activity {
         subLp.topMargin = dp(6);
         tabs.addView(subScroll, subLp);
 
-        VisualGroup[] groups = visualCategoryGroups(data);
+        VisualGroup[] groups = visualCategoryGroups();
         String activeGroup = visualActiveGroup(currentType[0], groups);
 
         for (VisualGroup group : groups) {
@@ -16620,109 +16120,230 @@ public class MainActivity extends Activity {
         }
     }
 
-    private void renderVisualItems(LinearLayout area, LinearLayout colors, String[] currentFigure, String[] gender, String[] currentType, JSONObject data, Runnable updatePreview) {
-        if (area == null) return;
-        if (colors != null) colors.removeAllViews();
-        visualItemTutorialTarget = null;
+    private final class WardrobeItems {
+        final GridView grid = new GridView(MainActivity.this);
+        final View progress = visualFigureDataLoadingView();
+        final TextView message = centerNote("");
+        final LinearLayout colors;
+        final String[] figure, gender, category;
+        final Runnable updatePreview, refresh;
+        final RequestManager images = Glide.with(MainActivity.this);
+        String visibleType = "";
+        int generation;
+        Future<?> request;
+        WardrobeAdapter adapter;
 
-        String uiType = currentType[0];
-        String itemType = getVisualItemTypeForUiCategory(uiType);
-        JSONObject category = visualCategory(data, itemType);
-        if (category == null) {
-            if (colors != null) colors.setVisibility(View.GONE);
-            area.removeAllViews();
-            area.addView(visualFigureDataLoadingView(), new LinearLayout.LayoutParams(-1, dp(300)));
-            loadVisualCategoryDataInto(data, itemType, () -> renderVisualItems(area, colors, currentFigure, gender, currentType, data, updatePreview), () -> {
-                area.removeAllViews();
-                area.addView(centerNote(t(R.string.cannot_load_visuals)));
-            });
-            return;
-        }
+        WardrobeItems(FrameLayout host, LinearLayout colors, String[] figure, String[] gender,
+                      String[] category, Runnable updatePreview, Runnable refresh) {
+            this.colors = colors;
+            this.figure = figure;
+            this.gender = gender;
+            this.category = category;
+            this.updatePreview = updatePreview;
+            this.refresh = refresh;
 
-        JSONArray items = category.optJSONArray("items");
-        if (items == null || items.length() == 0) {
-            if (colors != null) colors.setVisibility(View.GONE);
-            area.removeAllViews();
-            area.addView(centerNote(t(R.string.no_items_found)));
-            return;
-        }
-
-        if (colors != null) colors.setVisibility(View.VISIBLE);
-        area.removeAllViews();
-
-        LinearLayout container = new LinearLayout(this);
-        container.setOrientation(LinearLayout.VERTICAL);
-        container.setPadding(0, 0, 0, 0);
-        area.addView(container, new LinearLayout.LayoutParams(-1, -2));
-
-        int perRow = 5;
-        LinearLayout row = null;
-        int shown = 0;
-        int totalEligible = 0;
-        String currentId = figurePartId(currentFigure[0], itemType);
-        int cellSize = dp(54);
-        int rowHeight = dp(62);
-        int gap = dp(8);
-
-        // Depois que o carregamento passou a usar o mesmo modelo do site, não limitamos mais
-        // os itens por aparelho. Todas as peças elegíveis da categoria são exibidas de uma vez.
-        int renderLimit = Integer.MAX_VALUE / 4;
-
-        if (isVisualRemovableType(uiType)) {
-            View remove = visualItemCell("", itemType, "0", currentFigure[0], true, currentId.isEmpty());
-            remove.setOnClickListener(v -> {
-                currentFigure[0] = removeFigurePart(currentFigure[0], itemType);
-                if (updatePreview != null) updatePreview.run();
-                renderVisualItems(area, colors, currentFigure, gender, currentType, data, updatePreview);
-            });
-            row = new LinearLayout(this);
-            row.setOrientation(LinearLayout.HORIZONTAL);
-            row.setGravity(Gravity.CENTER);
-            container.addView(row, lp(-1, rowHeight, 0, dp(8), 0, 4));
-            LinearLayout.LayoutParams rp = new LinearLayout.LayoutParams(cellSize, cellSize);
-            rp.rightMargin = gap;
-            row.addView(remove, rp);
-            shown = 1;
-        }
-
-        for (int i=0; i<items.length(); i++) {
-            JSONObject item = items.optJSONObject(i);
-            if (item == null || !item.optBoolean("selectable", true)) continue;
-            String g = firstText(item, "gender", "sex");
-            if (!visualGenderMatches(g, gender[0])) continue;
-            totalEligible++;
-            if (totalEligible > renderLimit) continue;
-
-            if (shown % perRow == 0 || row == null) {
-                row = new LinearLayout(this);
-                row.setOrientation(LinearLayout.HORIZONTAL);
-                row.setGravity(Gravity.CENTER);
-                container.addView(row, lp(-1, rowHeight, 0, shown == 0 ? dp(8) : 0, 0, 4));
-            }
-            final JSONObject finalItem = item;
-            final String itemId = firstText(item, "id");
-            String previewFigure = applyFigureItem(visualPreviewBaseFigure(gender[0], itemType), itemType, item, null);
-            View cell = visualItemCell("", itemType, itemId, previewFigure, false, itemId.equals(currentId));
-            cell.setOnClickListener(v -> {
-                currentFigure[0] = applyFigureItem(currentFigure[0], itemType, finalItem, null);
-                if ("hd".equals(itemType)) {
-                    gender[0] = normalizeVisualGender(firstText(finalItem, "gender", "sex"), gender[0]);
+            grid.setNumColumns(GridView.AUTO_FIT);
+            grid.setColumnWidth(dp(54));
+            grid.setStretchMode(GridView.STRETCH_SPACING_UNIFORM);
+            grid.setHorizontalSpacing(dp(8));
+            grid.setVerticalSpacing(dp(8));
+            grid.setPadding(dp(4), dp(8), dp(4), dp(8));
+            grid.setSelector(new ColorDrawable(Color.TRANSPARENT));
+            grid.setClipToPadding(false);
+            grid.setGravity(Gravity.CENTER);
+            grid.setNestedScrollingEnabled(true);
+            grid.setVerticalScrollBarEnabled(true);
+            grid.setScrollbarFadingEnabled(false);
+            tintScrollBar(grid);
+            grid.setOnTouchListener((v, event) -> {
+                int action = event.getActionMasked();
+                if (action == MotionEvent.ACTION_DOWN || action == MotionEvent.ACTION_MOVE) {
+                    requestDisallowParents(v, true);
+                } else if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
+                    requestDisallowParents(v, false);
                 }
-                markVisualItemSelected(container, cell);
-                if (updatePreview != null) updatePreview.run();
-                renderVisualColors(colors, currentFigure, uiType, finalItem, updatePreview, null);
+                return false;
             });
-            attachVisualItemLongPress(cell, itemType, itemId, previewFigure);
-            LinearLayout.LayoutParams cp = new LinearLayout.LayoutParams(cellSize, cellSize);
-            cp.rightMargin = gap;
-            row.addView(cell, cp);
-            if (visualItemTutorialTarget == null) visualItemTutorialTarget = cell;
-            shown++;
+            grid.setRecyclerListener(view -> ((WardrobeItemCell) view).clear(images));
+            grid.setOnItemClickListener((parent, view, position, id) -> {
+                if (adapter != null && position >= 0 && position < adapter.getCount()) select(position);
+            });
+            grid.setOnItemLongClickListener((parent, view, position, id) -> {
+                if (adapter == null || position < 0 || position >= adapter.getCount()) return false;
+                JSONObject item = adapter.getItem(position);
+                if (item == null) return false;
+                String idValue = firstText(item, "id");
+                showVisualItemInfoDialog(adapter.type, idValue, adapter.preview(item));
+                return true;
+            });
+
+            host.addView(grid, new FrameLayout.LayoutParams(-1, -1));
+            host.addView(progress, new FrameLayout.LayoutParams(-1, -1));
+            host.addView(message, new FrameLayout.LayoutParams(-1, -2, Gravity.CENTER));
         }
 
+        void show() {
+            String type = getVisualItemTypeForUiCategory(category[0]);
+            if (!category[0].equals(visibleType)) {
+                visibleType = category[0];
+                generation++;
+                if (request != null) request.cancel(true);
+                request = null;
+                clearGrid();
+            }
+            JSONObject data = wardrobeCache.get(type);
+            if (data == null) {
+                if (request == null || request.isCancelled()) load(type);
+                return;
+            }
+            progress.setVisibility(View.GONE);
+            if (adapter == null || adapter.data != data || !adapter.gender.equals(gender[0])) {
+                clearGrid();
+                adapter = new WardrobeAdapter(data, type, category[0], gender[0], figure, images);
+                grid.setAdapter(adapter);
+            }
+            if (adapter.getCount() == 0) {
+                showMessage(R.string.no_items_found, null);
+                return;
+            }
+            grid.setVisibility(View.VISIBLE);
+            message.setVisibility(View.GONE);
+            showColors(findVisualItemByFigure(data, figure[0], type));
+            updateSelection();
+        }
 
-        JSONObject selected = findVisualItemByFigure(category, currentFigure[0], itemType);
-        if (selected != null) renderVisualColors(colors, currentFigure, uiType, selected, updatePreview, null);
+        private void load(String type) {
+            grid.setVisibility(View.INVISIBLE);
+            colors.setVisibility(View.GONE);
+            message.setVisibility(View.GONE);
+            progress.setVisibility(View.VISIBLE);
+            final int version = generation;
+            request = wardrobeRequests.submit(() -> {
+                JSONObject cached=null;
+                try{
+                    cached=WardrobeIndex.expand(wardrobeCache.read(type,false));
+                }catch(Exception ignored){}
+                if(cached==null){
+                    try(InputStream input=getAssets().open("wardrobe/"+type+".json")){
+                        cached=WardrobeIndex.expand(new JSONObject(readAll(input)));
+                    }catch(Exception error){AppDiagnostics.failure("wardrobe_category",error);}
+                }
+                if (ProfileTaskScope.isRequestCancelled()) return;
+                final JSONObject result = cached;
+
+                uiHandler.post(() -> {
+                    if (activityDestroyed || generation != version) return;
+                    request = null;
+                    if (result != null) {
+                        wardrobeCache.put(type,result,true);
+                        refreshWardrobeIndex();
+                        refresh.run();
+                    } else {
+                        showMessage(R.string.cannot_load_visuals, () -> load(type));
+                    }
+                });
+
+            });
+        }
+
+        private void showMessage(int text, Runnable retry) {
+            grid.setVisibility(View.INVISIBLE);
+            colors.setVisibility(View.GONE);
+            progress.setVisibility(View.GONE);
+            message.setVisibility(View.VISIBLE);
+            message.setText(retry == null ? t(text) : t(text) + "\n" + t(R.string.retry_section));
+            message.setOnClickListener(retry == null ? null : v -> retry.run());
+            message.setClickable(retry != null);
+        }
+
+        private void select(int position) {
+            JSONObject item = adapter.getItem(position);
+            if (item == null) {
+                figure[0] = removeFigurePart(figure[0], adapter.type);
+            } else {
+                figure[0] = applyFigureItem(figure[0], adapter.type, item, null);
+                if ("hd".equals(adapter.type)) {
+                    gender[0] = normalizeVisualGender(firstText(item, "gender", "sex"), gender[0]);
+                }
+            }
+            updatePreview.run();
+            showColors(item);
+            updateSelection();
+        }
+
+        private void showColors(JSONObject item) {
+            colors.removeAllViews();
+            colors.setVisibility(item == null ? View.GONE : View.VISIBLE);
+            if (item != null) renderVisualColors(colors, figure, category[0], item, updatePreview, null);
+        }
+
+        private void updateSelection() {
+            for (int i = 0; i < grid.getChildCount(); i++) {
+                WardrobeItemCell cell = (WardrobeItemCell) grid.getChildAt(i);
+                cell.select(adapter.selected(cell.itemId));
+            }
+        }
+
+        private void clearGrid() {
+            for (int i = 0; i < grid.getChildCount(); i++) {
+                ((WardrobeItemCell) grid.getChildAt(i)).clear(images);
+            }
+            visualItemTutorialTarget = null;
+            grid.setAdapter(null);
+            adapter = null;
+        }
+
+        void close() {
+            generation++;
+            if (request != null) request.cancel(true);
+            clearGrid();
+        }
+    }
+
+    private final class WardrobeAdapter extends BaseAdapter {
+        final JSONObject data;
+        final String type, gender;
+        final String[] figure;
+        final RequestManager images;
+        final ArrayList<JSONObject> items = new ArrayList<>();
+
+        WardrobeAdapter(JSONObject data, String type, String uiType, String gender,
+                        String[] figure, RequestManager images) {
+            this.data = data;
+            this.type = type;
+            this.gender = gender;
+            this.figure = figure;
+            this.images = images;
+            JSONArray category = data.optJSONArray("items");
+            if (category == null || category.length() == 0) return;
+            if (isVisualRemovableType(uiType)) items.add(null);
+            for (int i = 0; i < category.length(); i++) {
+                JSONObject item = category.optJSONObject(i);
+                if (item != null && item.optBoolean("selectable", true)
+                        && visualGenderMatches(firstText(item, "gender", "sex"), gender)) {
+                    items.add(item);
+                }
+            }
+        }
+
+        @Override public int getCount() { return items.size(); }
+        @Override public JSONObject getItem(int position) { return items.get(position); }
+        @Override public long getItemId(int position) { return position; }
+
+        boolean selected(String id) { return id.equals(figurePartId(figure[0], type)); }
+
+        String preview(JSONObject item) {
+            return applyFigureItem(visualPreviewBaseFigure(gender, type), type, item, null);
+        }
+
+        @Override public View getView(int position, View recycled, ViewGroup parent) {
+            WardrobeItemCell cell = recycled == null ? new WardrobeItemCell() : (WardrobeItemCell) recycled;
+            JSONObject item = getItem(position);
+            String id = firstText(item, "id");
+            cell.bind(type, id, item == null ? "" : preview(item), item == null, selected(id), images);
+            if (item != null && visualItemTutorialTarget == null) visualItemTutorialTarget = cell;
+            return cell;
+        }
     }
 
     private boolean isLowMemoryVisualDevice() {
@@ -16743,33 +16364,6 @@ public class MainActivity extends Activity {
         return false;
     }
 
-    private void syncVisualItemSelection(View root, String currentId, String currentFigure, String itemType) {
-        if (root == null) return;
-        if (root instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) root;
-            for (int i=0; i<group.getChildCount(); i++) syncVisualItemSelection(group.getChildAt(i), currentId, currentFigure, itemType);
-        }
-        if (root instanceof FrameLayout && root.getTag() instanceof String) {
-            String tag = (String)root.getTag();
-            if (tag.startsWith("visual_item_cell:" + itemType + ":")) {
-                String id = tag.substring(("visual_item_cell:" + itemType + ":").length());
-                boolean selected = (currentId == null ? "" : currentId).equals(id);
-                applyVisualItemCellStyle(root, selected);
-            }
-        }
-    }
-
-    private void markVisualItemSelected(View root, View selectedCell) {
-        if (root == null) return;
-        if (root instanceof ViewGroup) {
-            ViewGroup group = (ViewGroup) root;
-            for (int i=0; i<group.getChildCount(); i++) markVisualItemSelected(group.getChildAt(i), selectedCell);
-        }
-        if (root instanceof FrameLayout && root.getTag() instanceof String && ((String)root.getTag()).startsWith("visual_item_cell:")) {
-            applyVisualItemCellStyle(root, root == selectedCell);
-        }
-    }
-
     private void applyVisualItemCellStyle(View cell, boolean selected) {
         if (cell == null) return;
         int selectedStroke = purple;
@@ -16777,46 +16371,6 @@ public class MainActivity extends Activity {
         int fill = selected ? mixColor(subtleSurfaceColor(), purple, lightTheme ? .14f : .24f) : subtleSurfaceColor();
         cell.setBackground(round(fill, dp(12), selected ? selectedStroke : normalStroke, selected ? 2 : 1));
         if (Build.VERSION.SDK_INT >= 21) cell.setElevation(selected ? dp(4) : 0);
-    }
-
-    private void attachVisualItemLongPress(final View cell, final String type, final String itemId, final String previewFigure) {
-        if (cell == null) return;
-        final boolean[] triggered = {false};
-        final float[] downX = {0f};
-        final float[] downY = {0f};
-        final Runnable[] pending = new Runnable[1];
-
-        cell.setOnTouchListener((v, event) -> {
-            int action = event.getAction();
-            if (action == MotionEvent.ACTION_DOWN) {
-                triggered[0] = false;
-                downX[0] = event.getX();
-                downY[0] = event.getY();
-                pending[0] = () -> {
-                    triggered[0] = true;
-                    try { v.performHapticFeedback(android.view.HapticFeedbackConstants.LONG_PRESS); } catch(Exception ignored) {}
-                    showVisualItemInfoDialog(type, itemId, previewFigure);
-                };
-                uiHandler.postDelayed(pending[0], 500L);
-                return false;
-            }
-
-            if (action == MotionEvent.ACTION_MOVE) {
-                float dx = Math.abs(event.getX() - downX[0]);
-                float dy = Math.abs(event.getY() - downY[0]);
-                if (dx > dp(12) || dy > dp(12)) {
-                    if (pending[0] != null) uiHandler.removeCallbacks(pending[0]);
-                }
-                return triggered[0];
-            }
-
-            if (action == MotionEvent.ACTION_UP || action == MotionEvent.ACTION_CANCEL) {
-                if (pending[0] != null) uiHandler.removeCallbacks(pending[0]);
-                return triggered[0];
-            }
-
-            return false;
-        });
     }
 
     private void showVisualItemInfoDialog(final String type, final String itemId, final String previewFigure) {
@@ -16954,38 +16508,47 @@ public class MainActivity extends Activity {
         return row;
     }
 
-    private View visualItemCell(String label, String type, String id, String figure, boolean remove, boolean selected) {
-        FrameLayout outer = new FrameLayout(this);
-        outer.setPadding(dp(4), dp(4), dp(4), dp(4));
-        outer.setTag("visual_item_cell:" + type + ":" + id);
-        applyVisualItemCellStyle(outer, selected);
+    private final class WardrobeItemCell extends FrameLayout {
+        final FrameLayout tile = new FrameLayout(MainActivity.this);
+        final ImageView image = new ImageView(MainActivity.this);
+        String itemId = "", imageUrl = "";
 
-        FrameLayout box = new FrameLayout(this);
-        box.setClipChildren(true);
-        box.setClipToPadding(true);
-        box.setBackground(round(Color.TRANSPARENT, dp(10), Color.TRANSPARENT, 0));
-        FrameLayout.LayoutParams bp = new FrameLayout.LayoutParams(dp(46), dp(46), Gravity.CENTER);
-        outer.addView(box, bp);
-
-        ImageView img = new ImageView(this);
-        img.setAdjustViewBounds(false);
-        img.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        img.setPadding(0, 0, 0, 0);
-        FrameLayout.LayoutParams ip = new FrameLayout.LayoutParams(dp(46), dp(72), Gravity.CENTER);
-        box.addView(img, ip);
-
-        if (remove) {
-            Glide.with(MainActivity.this).load("https://lite.habbonews.net/ferramentas/visuais/removable.png").into(img);
-            img.setScaleX(0.60f);
-            img.setScaleY(0.60f);
-        } else if (figure != null && !figure.isEmpty()) {
-            img.setScaleX(visualItemScale(type));
-            img.setScaleY(visualItemScale(type));
-            img.setTranslationY(dp(visualItemOffsetDp(type)));
-            loadAvatarImageKeepingCurrent(img, avatarFull(figure, 2));
+        WardrobeItemCell() {
+            super(MainActivity.this);
+            setLayoutParams(new AbsListView.LayoutParams(-1, dp(54)));
+            tile.setPadding(dp(4), dp(4), dp(4), dp(4));
+            addView(tile, new FrameLayout.LayoutParams(dp(54), dp(54), Gravity.CENTER));
+            FrameLayout box = new FrameLayout(MainActivity.this);
+            box.setBackground(round(Color.TRANSPARENT, dp(10), Color.TRANSPARENT, 0));
+            tile.addView(box, new FrameLayout.LayoutParams(dp(46), dp(46), Gravity.CENTER));
+            image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            box.addView(image, new FrameLayout.LayoutParams(dp(46), dp(72), Gravity.CENTER));
         }
 
-        return outer;
+        void bind(String type, String id, String preview, boolean remove, boolean selected, RequestManager images) {
+            itemId = id;
+            select(selected);
+            image.setScaleX(remove ? .60f : visualItemScale(type));
+            image.setScaleY(remove ? .60f : visualItemScale(type));
+            image.setTranslationY(remove ? 0 : dp(visualItemOffsetDp(type)));
+            String url = remove ? "https://lite.habbonews.net/ferramentas/visuais/removable.png" : avatarFull(preview, 2);
+            if (url.equals(imageUrl)) return;
+            imageUrl = url;
+            images.load(url).priority(com.bumptech.glide.Priority.HIGH).override(dp(46), dp(72)).fitCenter().dontAnimate().into(image);
+        }
+
+        void select(boolean selected) {
+            if (tile.getBackground() == null || tile.isSelected() != selected) {
+                tile.setSelected(selected);
+                applyVisualItemCellStyle(tile, selected);
+            }
+        }
+
+        void clear(RequestManager images) {
+            images.clear(image);
+            imageUrl = "";
+            if (visualItemTutorialTarget == this) visualItemTutorialTarget = null;
+        }
     }
 
     private void renderVisualColors(LinearLayout colors, String[] currentFigure, String type, JSONObject item, Runnable updatePreview, Runnable refreshItems) {
@@ -17236,13 +16799,6 @@ public class MainActivity extends Activity {
         return box;
     }
 
-    private JSONObject visualCategory(JSONObject data, String type) {
-        if (data == null) return null;
-        JSONObject cats = data.optJSONObject("categories");
-        if (cats == null) return null;
-        return cats.optJSONObject(type);
-    }
-
     private JSONObject findVisualItemByFigure(JSONObject category, String figure, String type) {
         String id = figurePartId(figure, type);
         if (id.isEmpty()) return null;
@@ -17304,21 +16860,7 @@ public class MainActivity extends Activity {
     }
 
     private String setFigurePart(String figure, String type, String part) {
-        ArrayList<String> parts = new ArrayList<>();
-        boolean replaced = false;
-        if (figure != null && !figure.trim().isEmpty()) {
-            for (String p : figure.split("\\.")) {
-                if (p.trim().isEmpty()) continue;
-                if (p.startsWith(type + "-")) {
-                    if (part != null && !part.isEmpty()) parts.add(part);
-                    replaced = true;
-                } else {
-                    parts.add(p);
-                }
-            }
-        }
-        if (!replaced && part != null && !part.isEmpty()) parts.add(part);
-        return TextUtils.join(".", parts);
+        return FittingRoom.replace(figure,type,part);
     }
 
     private String removeFigurePart(String figure, String type) {
@@ -17339,12 +16881,12 @@ public class MainActivity extends Activity {
         return fallback == null ? "M" : fallback;
     }
 
-    private String detectVisualGenderFromFigure(String figure, JSONObject figureData, String fallback) {
+    private String detectVisualGenderFromFigure(String figure, String fallback) {
         String safeFallback = normalizeVisualGender(fallback, "M");
         String hdId = figurePartId(figure, "hd");
         if (hdId.isEmpty()) return safeFallback;
         try {
-            JSONObject body = visualCategory(figureData, "hd");
+            JSONObject body = wardrobeCache.get("hd");
             JSONArray items = body == null ? null : body.optJSONArray("items");
             if (items != null) {
                 for (int i = 0; i < items.length(); i++) {
@@ -17404,19 +16946,14 @@ public class MainActivity extends Activity {
         }
     }
 
-    private VisualGroup[] visualCategoryGroups(JSONObject data) {
-        ArrayList<VisualGroup> out = new ArrayList<>();
-        addVisualGroupIfAvailable(out, data, new VisualGroup("body", categoryIconUrl("hd", false), true, "hd"));
-        addVisualGroupIfAvailable(out, data, new VisualGroup("hair", categoryIconUrl("hr", false), false, "hr","ha","he","ea","fa"));
-        addVisualGroupIfAvailable(out, data, new VisualGroup("tops", categoryIconUrl("ch", false), false, "ch","ca","cc","cp"));
-        addVisualGroupIfAvailable(out, data, new VisualGroup("bottoms", categoryIconUrl("lg", false), false, "lg","sh","wa"));
-        addVisualGroupIfAvailable(out, data, new VisualGroup("extras", categoryIconUrl("mc", false), false, "pt","mc"));
-        return out.toArray(new VisualGroup[0]);
-    }
-
-    private void addVisualGroupIfAvailable(ArrayList<VisualGroup> out, JSONObject data, VisualGroup group) {
-        // Mantém todas as categorias visíveis; os dados de cada subcategoria são carregados sob demanda.
-        out.add(group);
+    private VisualGroup[] visualCategoryGroups() {
+        return new VisualGroup[]{
+                new VisualGroup("body", categoryIconUrl("hd", false), true, "hd"),
+                new VisualGroup("hair", categoryIconUrl("hr", false), false, "hr", "ha", "he", "ea", "fa"),
+                new VisualGroup("tops", categoryIconUrl("ch", false), false, "ch", "ca", "cc", "cp"),
+                new VisualGroup("bottoms", categoryIconUrl("lg", false), false, "lg", "sh", "wa"),
+                new VisualGroup("extras", categoryIconUrl("mc", false), false, "pt", "mc")
+        };
     }
 
     private String visualActiveGroup(String type, VisualGroup[] groups) {
@@ -17788,7 +17325,7 @@ public class MainActivity extends Activity {
         preview.setGravity(Gravity.CENTER_VERTICAL);
         View colorPreview = new View(this);
         preview.addView(colorPreview, new LinearLayout.LayoutParams(dp(46), dp(46)));
-        EditText hex = new EditText(this);
+        EditText hex = themedField();
         hex.setSingleLine(true);
         hex.setTextSize(16);
         hex.setTextColor(primaryTextColor());
@@ -17963,7 +17500,6 @@ public class MainActivity extends Activity {
         save.run();
         loadAppearancePreferences();
         applySystemBarsForTheme();
-        visualItemViewsSessionCache.clear();
         rebuildUiPreservingProfile();
         showSettingsDialog(dialog);
     }
@@ -18711,6 +18247,7 @@ public class MainActivity extends Activity {
     }
 
     private boolean handleAppBack() {
+        if (closeFilter!=null) {closeFilter.run();return true;}
         if (openingLoad != null) return false;
         if (accessGateReason != AccessGateReason.NONE) return true;
         if (tutorialOverlayView != null && tutorialOverlayView.getParent() == screen) {
@@ -19002,6 +18539,10 @@ public class MainActivity extends Activity {
         status.lastAccess = !privateProfile && status.presenceKnown
                 && !Boolean.FALSE.equals(optBoolNullable(obj, "lastAccessTimeVisible", "showLastAccessTime"))
                 ? firstText(obj, "lastAccessTime", "lastLoginTime", "lastOnline", "lastVisit") : "";
+        if (!privateProfile && (item.uniqueId.isEmpty() || item.uniqueId.equals(status.uniqueId))) {
+            String key=favoriteKey(item);
+            uiHandler.post(()->{if(favoriteProfiles.contains(item))recordNews(key,obj);});
+        }
         status.checkedAtMs = System.currentTimeMillis();
         return status;
     }
@@ -19242,6 +18783,7 @@ public class MainActivity extends Activity {
             if (favoriteKey(item).equals(key)) {
                 deleteFavoriteHeadCache(item.hotelKey, item.nick);
                 favoriteOnlineStates.remove(key);
+                news().edit().remove(key).apply();
                 favoriteProfiles.remove(i);
                 saveFavoriteProfiles();
                 updateFavoriteOnlineBadgeText();
@@ -19254,6 +18796,9 @@ public class MainActivity extends Activity {
             return;
         }
         favoriteProfiles.add(0, new ProfileHistoryItem(nick.trim(), r.figure, hotel, r.uniqueId));
+        if(!r.privateProfile && !r.banned)try{
+            recordNews(key,new JSONObject().put("uniqueId",r.uniqueId).put("name",nick).put("figureString",r.figure).put("motto",r.motto));
+        }catch(JSONException ignored){}
         while (favoriteProfiles.size() > MAX_FAVORITES) favoriteProfiles.remove(favoriteProfiles.size() - 1);
         saveFavoriteProfiles();
         updateFavoriteOnlineBadgeText();
@@ -19287,7 +18832,18 @@ public class MainActivity extends Activity {
 
         TextView title = habboText(t(R.string.favorites), 28, true);
         title.setGravity(Gravity.START);
-        wrap.addView(title, lp(-1, -2, 0, 0, 0, 18));
+        LinearLayout newsBar=new LinearLayout(this);
+        newsBar.setGravity(Gravity.CENTER_VERTICAL);
+        newsBar.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        ImageButton newsButton=new ImageButton(this);
+        newsButton.setContentDescription(t(R.string.news_title));
+        newsButton.setBackground(ripple(new ColorDrawable(Color.TRANSPARENT)));
+        newsButton.setPadding(dp(5),dp(5),dp(5),dp(5));
+        newsButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
+        newsButton.setImageDrawable(new ToxicIcons("news_bell",accentTextColor()));
+        newsButton.setOnClickListener(v->showFavoriteNews(dialog));
+        newsBar.addView(newsButton,new LinearLayout.LayoutParams(dp(48),dp(48)));
+        wrap.addView(newsBar,lp(-1,-2,0,0,0,12));
 
         ScrollView sv = new ScrollView(this);
         sv.setVerticalScrollBarEnabled(false);
@@ -19476,6 +19032,7 @@ public class MainActivity extends Activity {
                     deleteFavoriteHeadCache(f.hotelKey, f.nick);
                     favoriteOnlineStates.remove(favoriteKey(f));
                     favoriteStatusCache.remove(favoriteKey(f));
+                    news().edit().remove(favoriteKey(f)).apply();
                     favoriteProfiles.remove(i);
                 }
             }
@@ -19643,12 +19200,12 @@ public class MainActivity extends Activity {
     }
 
     private void bindProfileCardOpenAndHold(final View target, final String nick, final String hotelKey, final String fallbackFigure, final String uniqueId, final Runnable openAction) {
-        bindProfileCardOpenAndHold(target, nick, hotelKey, fallbackFigure, uniqueId, false, null, openAction);
+        bindProfileCardOpenAndHold(target, nick, hotelKey, fallbackFigure, uniqueId, false, null, null, openAction);
     }
 
     private void bindProfileCardOpenAndHold(final View target, final String nick, final String hotelKey,
                                             final String fallbackFigure, final String uniqueId,
-                                            boolean banned, JSONObject cardRecord, final Runnable openAction) {
+                                            boolean banned, JSONObject cardRecord, Dialog groupDialog, final Runnable openAction) {
         if (target == null) return;
         target.setClickable(true);
         final Runnable[] holdTask = new Runnable[1];
@@ -19666,7 +19223,7 @@ public class MainActivity extends Activity {
                 if (holdTask[0] != null) uiHandler.removeCallbacks(holdTask[0]);
                 holdTask[0] = () -> {
                     fired[0] = true;
-                    showMiniProfilePreviewDialog(nick, hotelKey, fallbackFigure, uniqueId, banned, cardRecord);
+                    showMiniProfilePreviewDialog(nick, hotelKey, fallbackFigure, uniqueId, banned || resolveBannedFromHistoricalData(cardRecord), cardRecord, groupDialog);
                 };
                 uiHandler.postDelayed(holdTask[0], 500L);
                 return true;
@@ -19766,13 +19323,14 @@ public class MainActivity extends Activity {
         items.setOrientation(LinearLayout.VERTICAL);
         items.setPaddingRelative(0, 0, dp(8), 0);
         scroll.addView(items, new ScrollView.LayoutParams(-1, -2));
+        scroll.setVerticalScrollBarEnabled(records.size()>1);
         header.names.addView(scroll, new LinearLayout.LayoutParams(-1, 0, 1f));
         for (JSONObject record : records) items.addView(previousNameRow(record));
         ViewCompat.setAccessibilityPaneTitle(header.names, t(R.string.previous_names));
     }
 
     private void showMiniProfilePreviewDialog(final String nick, final String hotelKey, final String fallbackFigure,
-                                              final String uniqueId, boolean bannedFromCard, JSONObject cardRecord) {
+                                              final String uniqueId, boolean bannedFromCard, JSONObject cardRecord, Dialog groupDialog) {
         final Dialog dialog = new Dialog(this);
         LinearLayout rootDialog = new LinearLayout(this);
         rootDialog.setOrientation(LinearLayout.VERTICAL);
@@ -19864,6 +19422,7 @@ public class MainActivity extends Activity {
             String openNick = data != null && data.nick != null && !data.nick.trim().isEmpty() ? data.nick : nick;
             String openId = data != null && data.uniqueId != null && !data.uniqueId.trim().isEmpty() ? data.uniqueId : uniqueId;
             String openFig = data != null && data.figure != null && !data.figure.trim().isEmpty() ? data.figure : fallbackFigure;
+            if(groupDialog!=null)groupDialog.dismiss();
             openMiniProfileFull(openNick, hotelKey, openId, openFig);
         });
 
@@ -19889,11 +19448,20 @@ public class MainActivity extends Activity {
             w.setAttributes(params);
         }
 
+        if(groupDialog!=null && cardRecord!=null)memberBanListeners.put(cardRecord,()->{
+            if(!dialog.isShowing())return;
+            badges.removeAllViews();
+            badges.addView(profileBadge(t(R.string.profile_banned),"ban",red));
+            rootDialog.setBackground(round(dialogFillColor(),dp(22),Color.argb(150,248,82,82),2));
+            if(stats.getChildCount()>0)stats.removeViewAt(0);
+            stats.addView(miniPresenceRow(false,true),0);
+        });
         Future<?> loadingPreview = executor.submit(() -> {
             MiniProfilePreview data = fetchMiniProfilePreview(nick, hotelKey, initialFigure, uniqueId, bannedFromCard);
             runOnUiThread(() -> {
                 try {
                     if (activityDestroyed || !dialog.isShowing()) return;
+                    if(groupDialog!=null && resolveBannedFromHistoricalData(cardRecord))data.banned=true;
                     loaded[0] = data;
                     if (!data.figure.isEmpty() && !data.figure.equals(initialFigure)) {
                         loadAvatarImageKeepingCurrent(avatar, avatarFull(data.figure, 2));
@@ -19927,7 +19495,7 @@ public class MainActivity extends Activity {
                             redBorder ? 2 : 1
                     ));
                     stats.removeAllViews();
-                    boolean online = data.presence == PresenceRepository.State.ONLINE;
+                    boolean online = !data.banned && data.presence == PresenceRepository.State.ONLINE;
                     stats.addView(miniPresenceRow(online, redBorder));
                     stats.addView(miniStatRow("clock", t(R.string.last_login), niceDate(data.lastAccess), timeAgoText(data.lastAccess), redBorder));
                     stats.addView(miniStatRow("calendar", t(R.string.creation), niceDateOnly(data.memberSince), timeAgoText(data.memberSince), redBorder));
@@ -19945,6 +19513,7 @@ public class MainActivity extends Activity {
             });
         });
         dialog.setOnDismissListener(dismissed -> {
+            if(groupDialog!=null)memberBanListeners.remove(cardRecord);
             loadingPreview.cancel(true);
             appDialogs.remove(dialog);
         });
@@ -20936,5 +20505,432 @@ public class MainActivity extends Activity {
         @Override public void setAlpha(int a){p.setAlpha(a);}
         @Override public void setColorFilter(android.graphics.ColorFilter f){p.setColorFilter(f);}
         @Override public int getOpacity(){return PixelFormat.TRANSLUCENT;}
+    }
+    private EditText openFilter;
+    private View filterButton;
+    private Runnable closeFilter;
+
+    private boolean touches(View v, MotionEvent e) {
+        Rect bounds = new Rect();
+        return v != null && v.getGlobalVisibleRect(bounds)
+                && bounds.contains((int)e.getRawX(), (int)e.getRawY());
+    }
+
+    @Override public boolean dispatchTouchEvent(MotionEvent e) {
+        if (e.getActionMasked() == MotionEvent.ACTION_DOWN && closeFilter != null
+                && !touches(openFilter,e) && !touches(filterButton,e)) closeFilter.run();
+        return super.dispatchTouchEvent(e);
+    }
+
+    private void filterHeader(LinearLayout card, TextView title, EditText field) {
+        LinearLayout bar = new LinearLayout(this);
+        bar.setGravity(Gravity.CENTER_VERTICAL);
+        card.removeView(title);
+        bar.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        card.addView(bar,0,lp(-1,-2,0,0,0,10));
+        field.setFocusableInTouchMode(true);
+        field.setVisibility(View.GONE);
+        FrameLayout clip=new FrameLayout(this);
+        card.removeView(field);
+        clip.addView(field,new FrameLayout.LayoutParams(-1,dp(46)));
+        card.addView(clip,1,new LinearLayout.LayoutParams(-1,0));
+        ValueAnimator[] anim={null};
+        java.util.function.Consumer<Boolean> expand=show->{
+            if(anim[0]!=null)anim[0].cancel();
+            field.setVisibility(View.VISIBLE);
+            ValueAnimator a=ValueAnimator.ofInt(clip.getLayoutParams().height,show?dp(52):0);
+            anim[0]=a;
+            a.setDuration(animationsEnabled()?300:0);
+            a.addUpdateListener(frame->{
+                int height=(Integer)frame.getAnimatedValue();
+                clip.getLayoutParams().height=height;
+                clip.setAlpha(height/(float)dp(52));
+                clip.requestLayout();
+                if(!show && height==0)field.setVisibility(View.GONE);
+            });
+            a.start();
+        };
+        Runnable collapse = () -> {
+            if(openFilter!=field)return;
+            openFilter=null; filterButton=null; closeFilter=null;
+            field.clearFocus();
+            ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).hideSoftInputFromWindow(field.getWindowToken(),0);
+            expand.accept(false);
+        };
+        View toggle=uiIconButton("search",field.getHint().toString(),null);
+        toggle.setOnClickListener(v->{
+            boolean active=openFilter==field;
+            if(closeFilter!=null)closeFilter.run();
+            if(active)return;
+            openFilter=field; filterButton=v; closeFilter=collapse;
+            expand.accept(true);
+            field.postOnAnimation(new Runnable(){
+                int frames;
+                public void run(){
+                    if(openFilter!=field || !field.isAttachedToWindow())return;
+                    if(clip.getHeight()<dp(45) && ++frames<25){field.postOnAnimation(this);return;}
+                    field.requestFocus();
+                    field.setSelection(field.length());
+                    field.requestRectangleOnScreen(new Rect(0,0,field.getWidth(),field.getHeight()));
+                    field.post(()->{
+                        if(openFilter==field && field.hasFocus())
+                            ((InputMethodManager)getSystemService(INPUT_METHOD_SERVICE)).showSoftInput(field,InputMethodManager.SHOW_IMPLICIT);
+                    });
+                }
+            });
+        });
+        field.setTag(R.id.expand_search,toggle);
+        bar.addView(toggle,new LinearLayout.LayoutParams(dp(44),dp(44)));
+
+        field.addOnAttachStateChangeListener(new View.OnAttachStateChangeListener(){
+            public void onViewAttachedToWindow(View v){}
+            public void onViewDetachedFromWindow(View v){
+                if(anim[0]!=null)anim[0].cancel();
+                if(openFilter==v){openFilter=null;filterButton=null;closeFilter=null;}
+            }
+        });
+        TextView chip=dialogButton("");
+        card.addView(chip,2,lp(-1,-2,0,0,0,6));
+        chip.setSingleLine(true);
+        chip.setOnClickListener(v->field.setText(""));
+        Runnable sync=()->{
+            String q=field.getText().toString().trim();
+            chip.setText(q+"    ×");
+            chip.setVisibility(q.isEmpty()||field.hasFocus()?View.GONE:View.VISIBLE);
+        };
+        field.setOnFocusChangeListener((v,f)->{sync.run();});
+        field.addTextChangedListener(new TextWatcher(){
+            public void afterTextChanged(Editable e){sync.run();}
+            public void beforeTextChanged(CharSequence s,int a,int b,int c){}
+            public void onTextChanged(CharSequence s,int a,int b,int c){}
+        });
+        sync.run();
+    }
+
+    private TextView actionRow(LinearLayout parent,String title,Runnable fn) {
+        TextView button=dialogButton(title);
+        button.setMinHeight(dp(46));
+        button.setPadding(dp(8),dp(9),dp(8),dp(9));
+        button.setOnClickListener(v->fn.run());
+        parent.addView(button,lp(-1,-2,0,4,0,8));
+        return button;
+    }
+
+    private SharedPreferences news(){return getSharedPreferences("favorite_changes",MODE_PRIVATE);}
+    private synchronized void recordNews(String key,JSONObject user){
+        try{
+            JSONObject old=new JSONObject(news().getString(key,"{}"));
+            JSONObject updated=FavoriteChanges.merge(old,user);
+            if(updated!=null)news().edit().putString(key,updated.toString()).apply();
+        }catch(JSONException ignored){}
+    }
+
+    private void showFavoriteNews(Dialog parent){
+        Dialog d=new Dialog(this);
+        LinearLayout col=new LinearLayout(this);
+        col.setOrientation(LinearLayout.VERTICAL);
+        col.setPadding(dp(16),dp(16),dp(16),dp(16));
+        col.setBackground(round(dialogFillColor(),dp(18),dialogStrokeColor(),1));
+        col.addView(text(t(R.string.news_title),20,primaryTextColor(),true));
+        ScrollView scroll=new ScrollView(this);
+        LinearLayout list=new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list); tintScrollBar(scroll);
+        col.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        SharedPreferences.Editor read=news().edit();
+        for(ProfileHistoryItem item:favoriteProfiles)try{
+            String key=favoriteKey(item);
+            JSONObject o=new JSONObject(news().getString(key,"{}"));
+            int mask=o.optInt("changes");
+            if(mask==0)continue;
+            ArrayList<String> changes=new ArrayList<>();
+            if((mask&1)!=0)changes.add("Nick");
+            if((mask&2)!=0)changes.add(t(R.string.news_motto));
+            if((mask&4)!=0)changes.add(t(R.string.news_look));
+            actionRow(list,o.optString("name",item.nick)+"  ·  "+hotelLabel(item.hotelKey)+"\n"+TextUtils.join(" • ",changes),
+                ()->{d.dismiss();openProfileListItem(item,parent);});
+            read.putString(key,o.put("changes",0).toString());
+        }catch(JSONException ignored){}
+        if(list.getChildCount()==0)list.addView(centerNote(t(R.string.news_empty)));
+        actionRow(col,t(R.string.close),d::dismiss);
+        d.setContentView(col);
+        showProfileDetailDialog(d,col);
+        d.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        d.getWindow().setLayout(Math.min(dp(440),getResources().getDisplayMetrics().widthPixels-dp(32)),
+            (int)(getResources().getDisplayMetrics().heightPixels*.66));
+        read.apply();
+    }
+
+    private EditText themedField(){
+        EditText field=new EditText(this);
+        int color=accentTextColor();
+        field.setHighlightColor(adjustAlpha(color,.30f));
+
+        if(Build.VERSION.SDK_INT>=29){
+            GradientDrawable cursor=new GradientDrawable();
+            cursor.setColor(color);
+            cursor.setSize(dp(2),dp(22));
+            field.setTextCursorDrawable(cursor);
+            Drawable[] handles={field.getTextSelectHandle(),field.getTextSelectHandleLeft(),field.getTextSelectHandleRight()};
+            for(Drawable handle:handles)if(handle!=null)handle.mutate().setTint(color);
+        }
+        return field;
+    }
+
+    private volatile JSONObject outfitCatalog;
+    private final Object catalogLock = new Object();
+
+    private JSONObject outfitCatalog() {
+        synchronized(catalogLock) {
+            if(outfitCatalog==null) {
+                try(InputStream input=getAssets().open("outfit-catalog.json")) {
+                    outfitCatalog=new JSONObject(readAll(input));
+                } catch(Exception e) {
+                    AppDiagnostics.failure("clothing_catalog",e);
+                    outfitCatalog=new JSONObject();
+                }
+            }
+            return outfitCatalog;
+        }
+    }
+
+    private final class ClothingStrip {
+        final ProfileCollections owner=profileCollections;
+        final String id=owner.profile.uniqueId;
+        final boolean worn;
+        final String label;
+        final LinearLayout card, line, status;
+        final HorizontalScrollView scroll;
+        final TextView title;
+        final Set<String> seen=new HashSet<>();
+        int next=1, emptyPages;
+        boolean loading, failed;
+
+        ClothingStrip(boolean mostWorn) {
+            worn=mostWorn;
+            label=t(worn?R.string.worn:R.string.closet);
+            card=sectionCard(null,0,false);
+            title=habboText(label,19,true);
+            title.setTextColor(primaryTextColor());
+            card.addView(title,lp(-1,-2,0,0,0,12));
+            scroll=new HorizontalScrollView(MainActivity.this);
+            scroll.setHorizontalScrollBarEnabled(false);
+            line=new LinearLayout(MainActivity.this);
+            scroll.addView(line);
+            card.addView(scroll,lp(-1,-2,0,0,0,0));
+            line.setGravity(Gravity.CENTER_VERTICAL);
+            status=new LinearLayout(MainActivity.this);
+            status.setOrientation(LinearLayout.VERTICAL);
+            status.setGravity(Gravity.CENTER);
+            line.addView(status,new LinearLayout.LayoutParams(dp(92),dp(136)));
+            collectionProgress(status);
+            scroll.setOnScrollChangeListener((v,x,y,oldX,oldY)->{
+                if(x>oldX && !failed && x+v.getWidth()+dp(210)>=line.getWidth()) load();
+            });
+            loadNearViewport(card,mainScroll,()->card.post(this::load));
+        }
+
+        boolean current() {
+            return card.isAttachedToWindow() && owner.active() && id.equals(owner.profile.uniqueId);
+        }
+
+        void load(){load(false);}
+        void load(boolean retried) {
+            if(loading || next==0 || !current())return;
+            loading=true;
+            failed=false;
+            status.setVisibility(View.VISIBLE);
+            status.removeAllViews();
+            collectionProgress(status);
+            int page=next;
+            profileRequestsExecutor.execute(()->{
+                try{
+                    Object raw=getJsonAny(ProfileClothing.url(enc(id),worn,page));
+                    ProfileClothing result=new ProfileClothing(raw,worn,page,outfitCatalog());
+                    runOnUiThread(()->append(result));
+                }catch(InterruptedException cancelled){
+                    Thread.currentThread().interrupt();
+                }catch(Exception error){
+                    AppDiagnostics.failure("profile_clothing",error);
+                    runOnUiThread(()->{
+                        if(!current())return;
+                        loading=false;
+                        if(!retried && habbodexAvailable && habbodexChallengeUrl==null
+                                && ProfileClothing.retryable(error)){
+                            loading=true;
+                            status.postDelayed(()->{
+                                loading=false;
+                                if(current() && next==page)load(true);
+                            },650);
+                            return;
+                        }
+                        failed=true;
+                        status.removeAllViews();
+                        TextView retry=dialogButton(t(R.string.retry_section));
+                        retry.setGravity(Gravity.CENTER);
+                        retry.setTextSize(12);
+                        retry.setOnClickListener(v->load());
+                        status.addView(retry,lp(-1,-2,2,0,2,0));
+                    });
+                }
+            });
+        }
+
+        void append(ProfileClothing data) {
+            if(!current())return;
+            status.removeAllViews();
+            status.setVisibility(View.GONE);
+            int before=seen.size();
+            for(JSONObject item:data.items) {
+                String code=ClothingDetails.code(item);
+                if(!seen.add(code))continue;
+                LinearLayout tile=new LinearLayout(MainActivity.this);
+                tile.setOrientation(LinearLayout.VERTICAL);
+                tile.setGravity(Gravity.CENTER);
+                tile.setBackground(ripple(tabBg(false)));
+                tile.setMinimumHeight(dp(136));
+                tile.setPadding(0,dp(10),0,dp(10));
+                line.addView(tile,line.indexOfChild(status),lp(dp(108),-2,0,0,8,0));
+                ImageView image=new ImageView(MainActivity.this);
+                image.setScaleType(ImageView.ScaleType.FIT_CENTER);
+                tile.addView(image,lp(dp(48),dp(48),0,0,0,6));
+                loadNearViewport(image,scroll,()->loadClothingImage(image,item,true));
+                TextView name=text(clothingName(item,code),12,primaryTextColor(),false);
+                name.setGravity(Gravity.CENTER);
+                name.setLines(2);
+                name.setEllipsize(TextUtils.TruncateAt.END);
+                tile.addView(name,lp(-1,-2,5,0,5,0));
+                if(worn){
+                    long count=item.optLong("wornCount",-1);
+                    TextView usage=text(count<0?"":formatCount(count)+"×",13,accentTextColor(),true);
+                    usage.setGravity(Gravity.CENTER);
+                    tile.addView(usage,lp(-1,-2,4,4,4,0));
+                }else{
+                    JSONObject offer=ClothingDetails.firstOffer(ClothingDetails.prices(item,currentHotelKey));
+                    if(offer!=null){
+                        ArrayList<String> spoken=new ArrayList<>();
+                        TextView price=text("",12,primaryTextColor(),false);
+                        price.setGravity(Gravity.CENTER);
+                        price.setText(clothingPriceText(item,offer,spoken));
+                        price.setContentDescription(TextUtils.join(", ",spoken));
+                        tile.addView(price,lp(-1,-2,3,4,3,0));
+                    }
+                }
+                tile.setOnClickListener(v->showClothingDetailsDialog(item));
+            }
+            loading=false;
+            next=data.next;
+            if(before==seen.size() && next>0){
+                if(++emptyPages<=2){scroll.post(this::load);return;}
+                next=0;
+            }else emptyPages=0;
+            if(seen.isEmpty()){card.setVisibility(View.GONE);return;}
+            String count=String.valueOf(seen.size());
+            if(data.total>seen.size() && next>0)count+="/"+formatCount(data.total);
+            title.setText(label+" ("+count+")");
+            if(next>0)scroll.post(()->{
+                if(scroll.getWidth()>0 && line.getWidth()<=scroll.getWidth()+scroll.getScrollX()+dp(120))load();
+            });
+        }
+    }
+
+    private void addGroupIcons(LinearLayout meta,JSONObject g,boolean header){
+        int access = GroupMetadata.access(g);
+        if (access != GroupMetadata.UNKNOWN) {
+            String symbol = access == GroupMetadata.OPEN ? "unlock"
+                    : access == GroupMetadata.REQUEST ? "key" : "lock";
+            meta.addView(groupMetadataIcon(symbol, groupAccessTextColor(g), groupAccessLabel(g)),
+                    new LinearLayout.LayoutParams(dp(26), dp(26)));
+        }
+        if (header) meta.addView(new Space(this),new LinearLayout.LayoutParams(dp(6),1));
+        else meta.addView(new Space(this), new LinearLayout.LayoutParams(0, 1, 1f));
+        int role = GroupMetadata.role(g);
+        String roleSymbol = role == GroupMetadata.OWNER ? "crown"
+                : role == GroupMetadata.ADMIN ? "shield" : "member";
+        int roleTint = role == GroupMetadata.MEMBER ? themeMutedColor() : accentTextColor();
+        meta.addView(groupMetadataIcon(roleSymbol, roleTint, groupUserRoleLabel(g)),
+                new LinearLayout.LayoutParams(dp(26), dp(26)));
+    }
+
+    private void openGroup(JSONObject group,String id,String name){
+        String hotel=currentHotelKey;
+        Dialog dialog=new Dialog(this);
+        LinearLayout body=new LinearLayout(this);
+        body.setOrientation(LinearLayout.VERTICAL);
+        body.setPadding(dp(16),dp(16),dp(16),dp(16));
+        body.setBackground(round(dialogFillColor(),dp(18),dialogStrokeColor(),1));
+        String profileId=activeRenderedProfile==null?"":activeRenderedProfile.uniqueId;
+        LinearLayout header=new LinearLayout(this);
+        header.setGravity(Gravity.CENTER_VERTICAL);
+        TextView title=habboText(name,18,true);
+        title.setPadding(0,0,dp(8),0);
+        header.addView(title,new LinearLayout.LayoutParams(0,-2,1));
+        addGroupIcons(header,group,true);
+        body.addView(header,lp(-1,-2,0,0,0,10));
+        ScrollView scroll=new ScrollView(this);
+        tintScrollBar(scroll);
+        LinearLayout list=new LinearLayout(this);
+        list.setOrientation(LinearLayout.VERTICAL);
+        scroll.addView(list);
+        body.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        String description=firstText(group,"description","desc");
+        if(!description.isEmpty()){
+            TextView about=habboText(description,14,false);
+            about.setTextColor(themeMutedColor());
+            about.setLineSpacing(dp(2),1f);
+            list.addView(about,lp(-1,-2,0,1,0,8));
+        }
+        LinearLayout members=collectionContent(list);
+        actionRow(body,t(R.string.close),dialog::dismiss);
+        dialog.setContentView(body);
+        showProfileDetailDialog(dialog,body);
+        dialog.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
+        dialog.getWindow().setLayout(Math.min(dp(440),getResources().getDisplayMetrics().widthPixels-dp(32)),
+                (int)(getResources().getDisplayMetrics().heightPixels*.74));
+        Runnable[] load=new Runnable[1];
+        Future<?>[] task={null};
+        load[0]=()->{
+            members.removeAllViews();
+            collectionProgress(members);
+            task[0]=profileRequestsExecutor.submit(()->{
+                try{
+                    Object raw=getJsonAny(habboApiUrl(hotel,"/api/public/groups/"+enc(id)+"/members"));
+                    ArrayList<JSONObject> people=HabbodexProfilePage.decode(raw,1,10).items;
+                    GroupMetadata.orderMembers(people,group,profileId,this::parseHabboDate);
+                    runOnUiThread(()->{
+                        if(!dialog.isShowing())return;
+                        int[] page={1};
+                        Runnable[] draw=new Runnable[1];
+                        draw[0]=()->{
+                            members.removeAllViews();
+                            members.addView(text(t(R.string.group_people)+" ("+people.size()+")",16,primaryTextColor(),true),lp(-1,-2,0,10,0,10));
+                            int columns=getResources().getDisplayMetrics().widthPixels>=dp(462)?3:2;
+                            int size=columns*5;
+                            int start=(page[0]-1)*size;
+                            int end=Math.min(start+size,people.size());
+                            for(int i=start;i<end;i+=columns){
+                                LinearLayout row=new LinearLayout(this);
+                                members.addView(row,lp(-1,-2,0,0,0,9));
+                                for(int col=0;col<columns;col++){
+                                    LinearLayout.LayoutParams cell=new LinearLayout.LayoutParams(0,-1,1);
+                                    if(col>0)cell.setMarginStart(dp(9));
+                                    row.addView(i+col<end?profileCard(people.get(i+col),false,dialog,hotel):new Space(this),cell);
+                                }
+                            }
+                            renderPager(members,people.size(),size,page,draw[0],()->scroll.post(()->scroll.scrollTo(0,0)));
+                        };
+                        draw[0].run();
+                    });
+                }catch(Exception error){
+                    runOnUiThread(()->{
+                        if(!dialog.isShowing())return;
+                        members.removeAllViews();
+                        collectionFailure(members,load[0]);
+                    });
+                }
+            });
+        };
+        dialog.setOnDismissListener(v->{if(task[0]!=null)task[0].cancel(true);appDialogs.remove(dialog);});
+        load[0].run();
     }
 }

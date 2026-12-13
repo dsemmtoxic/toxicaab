@@ -1,0 +1,13 @@
+<resources>
+    <string name="news_title">Suosikkien uutiset</string>
+    <string name="news_empty">Ei muutoksia.</string>
+    <string name="news_motto">Motto</string>
+    <string name="news_look">Asu</string>
+    <string name="search_mottos">Hae mottoja</string>
+    <string name="no_matches">Ei tuloksia</string>
+    <string name="worn">Käytetyimmät vaatteet</string>
+    <string name="closet">Pelaajan vaatekaappi</string>
+    <string name="past_groups">Aiemmat ryhmät</string>
+    <string name="try_piece">Sovita</string>
+    <string name="group_people">Jäsenet</string>
+</resources>

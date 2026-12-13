@@ -12,13 +12,15 @@ import java.util.Locale;
 /** Only attached, visible cards request presence; the controller owns its workers. */
 final class FriendPresenceController {
     interface Listener { void changed(PresenceRepository.State state); }
-    private static final long INTERVAL_MS = 30_000L;
+    static final long INTERVAL_MS = 30_000L;
     private final Handler main = new Handler(Looper.getMainLooper());
     private final ProfileTaskScope workers = new ProfileTaskScope(3);
+    private final ProfileTaskScope ownerWorker = new ProfileTaskScope(1);
     private final PresenceRepository repository;
     private final LinkedHashMap<String, Entry> entries = new LinkedHashMap<>();
     private boolean foreground, closed;
     private int generation;
+    private int ownerGeneration;
     private String pageKey = "";
     private String friendsHotel = "", friendsOwnerId = "";
     private boolean friendsInFlight;
@@ -52,14 +54,15 @@ final class FriendPresenceController {
 
     void beginPage(String key, String hotel, String ownerId) {
         String cleanOwnerId = ownerId == null ? "" : ownerId.trim();
-        if (!pageKey.equals(key) || !friendsHotel.equals(hotel) || !friendsOwnerId.equals(cleanOwnerId)) {
+        boolean ownerChanged = !friendsHotel.equals(hotel) || !friendsOwnerId.equals(cleanOwnerId);
+        if (!pageKey.equals(key) || ownerChanged) {
             generation++;
             workers.cancelPending();
             entries.clear();
             pageKey = key;
             friendsHotel = hotel;
             friendsOwnerId = cleanOwnerId;
-            resetFriends();
+            if (ownerChanged) resetFriends();
         } else {
             for (Entry entry : entries.values()) { entry.card = null; entry.listener = null; }
         }
@@ -80,6 +83,14 @@ final class FriendPresenceController {
         requestSoon();
     }
 
+    void useSnapshot(PresenceRepository.FriendsSnapshot snapshot, long checkedAt) {
+        if (snapshot == null || !snapshot.available || checkedAt <= friendsCheckedAt
+                || SystemClock.elapsedRealtime() - checkedAt >= INTERVAL_MS) return;
+        resetFriends();
+        currentFriends = snapshot;
+        friendsCheckedAt = checkedAt;
+    }
+
     void resume() {
         if (closed) return;
         foreground = true;
@@ -91,7 +102,7 @@ final class FriendPresenceController {
         main.removeCallbacks(tick);
         generation++;
         workers.cancelPending();
-        friendsInFlight = false;
+        resetFriends();
         for (Entry entry : entries.values()) entry.inFlight = false;
     }
 
@@ -109,6 +120,8 @@ final class FriendPresenceController {
     }
 
     private void resetFriends() {
+        ownerGeneration++;
+        ownerWorker.cancelPending();
         friendsInFlight = false;
         friendsCheckedAt = 0L;
         currentFriends = null;
@@ -143,10 +156,11 @@ final class FriendPresenceController {
             if (!friendsInFlight) {
                 friendsInFlight = true;
                 final String hotel = friendsHotel, ownerId = friendsOwnerId;
-                workers.execute(() -> {
+                int requestOwnerGeneration = ownerGeneration;
+                ownerWorker.execute(() -> {
                     PresenceRepository.FriendsSnapshot result = repository.fetchFriends(hotel, ownerId);
                     main.post(() -> {
-                        if (closed || !foreground || generation != requestGeneration) return;
+                        if (closed || !foreground || ownerGeneration != requestOwnerGeneration) return;
                         friendsInFlight = false;
                         friendsCheckedAt = SystemClock.elapsedRealtime();
                         currentFriends = result;
@@ -186,5 +200,6 @@ final class FriendPresenceController {
         closed = true;
         entries.clear();
         workers.shutdownNow();
+        ownerWorker.shutdownNow();
     }
 }

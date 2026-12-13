@@ -1,6 +1,8 @@
 package com.toxic.search;
 
 import java.util.ArrayList;
+import java.util.Iterator;
+import java.util.Locale;
 import org.json.JSONArray;
 import org.json.JSONException;
 import org.json.JSONObject;
@@ -41,6 +43,7 @@ final class ProfileResumeSnapshot {
             if (state.matches(official) && official.officialOnly) source.officialFallback = official;
         }
         source.historyRequested = !visible.officialOnly && saved.optBoolean("historyLoaded");
+        source.refreshRestoredFriends = true;
         return new ProfileResumeSnapshot(source, saved.optJSONObject("collections"));
     }
 
@@ -53,9 +56,9 @@ final class ProfileResumeSnapshot {
                 .put("level", profile.level).put("starGems", profile.starGems).put("totalBadges", profile.totalBadges)
                 .put("online", profile.online).put("privateProfile", profile.privateProfile).put("banned", profile.banned)
                 .put("officialOnly", profile.officialOnly)
-                .put("habboPublic", profile.habboPublic).put("officialProfile", profile.officialProfile)
-                .put("dexProfile", profile.dexProfile).put("dex", profile.dex)
-                .put("officialProfileAttempted", profile.officialProfileAttempted)
+                .put("habboPublic", withoutFriendLists(profile.habboPublic))
+                .put("officialProfile", withoutFriendLists(profile.officialProfile))
+                .put("dexProfile", withoutFriendLists(profile.dexProfile)).put("dex", withoutFriendLists(profile.dex))
                 .put("officialPhotosAttempted", profile.officialPhotosAttempted)
                 .put("officialPhotosSucceeded", profile.officialPhotosSucceeded)
                 .put("previousNames", new JSONArray(profile.previousNames))
@@ -70,13 +73,6 @@ final class ProfileResumeSnapshot {
                 .put("photosHasMore", profile.photosHasMore).put("photosNextPage", profile.photosNextPage)
                 .put("photosRemotePaged", profile.photosRemotePaged).put("photosRemoteNextPage", profile.photosRemoteNextPage)
                 .put("photosFromOfficial", profile.photosFromOfficial).put("photosTotal", profile.photosTotal)
-                .put("friends", new JSONArray(profile.friends)).put("oldFriends", new JSONArray(profile.oldFriends))
-                .put("friendsHasMore", profile.friendsHasMore).put("friendsNextPage", profile.friendsNextPage)
-                .put("friendsPagedMode", profile.friendsPagedMode).put("friendsDatesReady", profile.friendsDatesReady)
-                .put("friendsTotal", profile.friendsTotal).put("removedFriendsTotal", profile.removedFriendsTotal)
-                .put("removedFriendsHasMore", profile.removedFriendsHasMore)
-                .put("removedFriendsNextPage", profile.removedFriendsNextPage)
-                .put("removedFriendsDataAvailable", profile.removedFriendsDataAvailable)
                 .put("rooms", new JSONArray(profile.rooms)).put("roomsTotal", profile.roomsTotal)
                 .put("oldRooms", new JSONArray(profile.oldRooms)).put("groups", new JSONArray(profile.groups))
                 .put("badges", new JSONArray(profile.badges)).put("badgesWithAchievements", new JSONArray(profile.badgesWithAchievements))
@@ -85,7 +81,7 @@ final class ProfileResumeSnapshot {
                 .put("badgesPagedMode", profile.badgesPagedMode).put("badgesTotal", profile.badgesTotal);
     }
 
-    private static ProfileResult decodeProfile(JSONObject json) {
+    private static ProfileResult decodeProfile(JSONObject json) throws JSONException {
         ProfileResult profile = new ProfileResult();
         profile.uniqueId = json.optString("uniqueId");
         profile.name = json.optString("name");
@@ -102,11 +98,10 @@ final class ProfileResumeSnapshot {
         profile.privateProfile = json.optBoolean("privateProfile");
         profile.banned = json.optBoolean("banned");
         profile.officialOnly = json.optBoolean("officialOnly");
-        profile.habboPublic = json.optJSONObject("habboPublic");
-        profile.officialProfile = json.optJSONObject("officialProfile");
-        profile.dexProfile = json.optJSONObject("dexProfile");
-        profile.dex = json.optJSONObject("dex");
-        profile.officialProfileAttempted = json.optBoolean("officialProfileAttempted");
+        profile.habboPublic = withoutFriendLists(json.optJSONObject("habboPublic"));
+        profile.officialProfile = withoutFriendLists(json.optJSONObject("officialProfile"));
+        profile.dexProfile = withoutFriendLists(json.optJSONObject("dexProfile"));
+        profile.dex = withoutFriendLists(json.optJSONObject("dex"));
         profile.officialPhotosAttempted = json.optBoolean("officialPhotosAttempted");
         profile.officialPhotosSucceeded = json.optBoolean("officialPhotosSucceeded");
         profile.previousNames = records(json, "previousNames");
@@ -129,17 +124,6 @@ final class ProfileResumeSnapshot {
         profile.photosRemoteNextPage = json.optInt("photosRemoteNextPage");
         profile.photosFromOfficial = json.optBoolean("photosFromOfficial");
         profile.photosTotal = json.optInt("photosTotal");
-        profile.friends = records(json, "friends");
-        profile.oldFriends = records(json, "oldFriends");
-        profile.friendsHasMore = json.optBoolean("friendsHasMore");
-        profile.friendsNextPage = json.optInt("friendsNextPage");
-        profile.friendsPagedMode = json.optBoolean("friendsPagedMode");
-        profile.friendsDatesReady = json.optBoolean("friendsDatesReady");
-        profile.friendsTotal = json.optInt("friendsTotal");
-        profile.removedFriendsTotal = json.optInt("removedFriendsTotal");
-        profile.removedFriendsHasMore = json.optBoolean("removedFriendsHasMore");
-        profile.removedFriendsNextPage = json.optInt("removedFriendsNextPage");
-        profile.removedFriendsDataAvailable = json.optBoolean("removedFriendsDataAvailable");
         profile.rooms = records(json, "rooms");
         profile.roomsTotal = json.optInt("roomsTotal");
         profile.oldRooms = records(json, "oldRooms");
@@ -152,6 +136,21 @@ final class ProfileResumeSnapshot {
         profile.badgesPagedMode = json.optBoolean("badgesPagedMode");
         profile.badgesTotal = json.optInt("badgesTotal");
         return profile;
+    }
+
+    private static JSONObject withoutFriendLists(JSONObject original) throws JSONException {
+        if (original == null) return null;
+        JSONObject result = new JSONObject();
+        Iterator<String> keys = original.keys();
+        while (keys.hasNext()) {
+            String key = keys.next();
+            String normalized = key.replace("-", "").replace("_", "").toLowerCase(Locale.ROOT);
+            if ("friends".equals(normalized) || "previousfriends".equals(normalized)
+                    || "removedfriends".equals(normalized) || "oldfriends".equals(normalized)) continue;
+            Object value = original.get(key);
+            result.put(key, value instanceof JSONObject ? withoutFriendLists((JSONObject) value) : value);
+        }
+        return result;
     }
 
     static ArrayList<JSONObject> records(JSONObject json, String name) {

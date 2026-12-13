@@ -99,6 +99,7 @@ final class ProfileTaskScope extends AbstractExecutorService {
 
         @Override public boolean cancel(boolean mayInterruptIfRunning) {
             if (!super.cancel(mayInterruptIfRunning)) return false;
+            pool.remove(this);
             HttpURLConnection active;
             synchronized (this) { active = connection; }
             if (mayInterruptIfRunning && active != null) connectionCanceller.execute(active::disconnect);

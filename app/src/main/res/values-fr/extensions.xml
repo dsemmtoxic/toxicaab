@@ -1,0 +1,13 @@
+<resources>
+    <string name="news_title">Actualités des favoris</string>
+    <string name="news_empty">Aucun changement.</string>
+    <string name="news_motto">Mission</string>
+    <string name="news_look">Look</string>
+    <string name="search_mottos">Rechercher une mission</string>
+    <string name="no_matches">Aucun résultat</string>
+    <string name="worn">Vêtements les plus portés</string>
+    <string name="closet">Garde-robe du joueur</string>
+    <string name="past_groups">Anciens groupes</string>
+    <string name="try_piece">Essayer</string>
+    <string name="group_people">Membres</string>
+</resources>

@@ -85,6 +85,27 @@ final class ClothingDetails {
         JSONObject info=hotelInfo(data,hotel); String key=tracked?"trackedOwnerCount":"ownerCount";
         return info==null || !info.has(key) || info.isNull(key) ? -1 : Math.max(-1,info.optLong(key,-1));
     }
+    static boolean legacyEmerald(JSONObject item) {
+        // The API has no icon discriminator. Use the NFTC rebranding announcement as a visual cutoff.
+        String date=releaseDate(item);
+        return !date.isEmpty() && date.compareTo("2023-12-20")<0;
+    }
+
+    static final String[] CURRENCIES={"credits","diamonds","duckets","silver","nftTokens"};
+
+    static boolean positive(JSONObject offer,String key){
+        double value=offer==null?0:offer.optDouble(key,0);
+        return value>0 && !Double.isInfinite(value);
+    }
+
+    static JSONObject firstOffer(JSONArray prices){
+        for(int i=0;prices!=null && i<prices.length();i++){
+            JSONObject offer=prices.optJSONObject(i);
+            for(String key:CURRENCIES)if(positive(offer,key))return offer;
+        }
+        return null;
+    }
+
     static JSONArray prices(JSONObject data,String hotel) {
         JSONArray prices=data==null?null:data.optJSONArray("prices");
         if(prices!=null && prices.length()>0)return prices;
