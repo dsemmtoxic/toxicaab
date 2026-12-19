@@ -117,4 +117,43 @@ public final class FriendsPresenceTest {
         assertEquals(PresenceRepository.State.UNKNOWN,
                 repository.fetch("br", "hhbr-another", "PrivateFriend").state);
     }
+
+    @Test public void changingPageAndReturningUsesTheLatestMembershipAndState() throws Exception {
+        JSONArray full = new JSONArray();
+        for (int i = 0; i < 13; i++) {
+            full.put(new JSONObject().put("uniqueId", "id-" + i).put("name", "Friend" + i).put("online", true));
+        }
+        JSONArray changed = new JSONArray(full.toString());
+        changed.getJSONObject(10).put("online", false);
+        changed.remove(0);
+        AtomicInteger calls = new AtomicInteger();
+        PresenceRepository source = new PresenceRepository(url -> {
+            int call = calls.getAndIncrement();
+            return call == 0 ? full.toString() : call == 1 ? changed.toString() : "[]";
+        });
+        assertEquals(13, source.fetchFriends("br","owner").onlineMembers("").size());
+        PresenceRepository.FriendsSnapshot second = source.fetchFriends("br","owner");
+        assertEquals(11, second.onlineMembers("").size());
+        assertEquals("Friend12", second.onlineMembers("").get(10).getString("name"));
+        for (JSONObject user : second.onlineMembers("")) {
+            assertEquals(PresenceRepository.State.ONLINE, second.stateFor(user.getString("uniqueId"),user.getString("name")));
+        }
+        assertTrue(source.fetchFriends("br","owner").onlineMembers("").isEmpty());
+        assertEquals(3, calls.get());
+    }
+
+    @Test public void onlineSearchIgnoresMissingStateAndDuplicates() throws Exception {
+        JSONArray rows = new JSONArray().put(new JSONObject(PRIVATE_FRIEND)).put(new JSONObject(PRIVATE_FRIEND))
+                .put(new JSONObject().put("name","FriendUnknown"))
+                .put(new JSONObject().put("username","FriendTwo").put("isOnline",1));
+        PresenceRepository.FriendsSnapshot list = new PresenceRepository.FriendsSnapshot(rows);
+        assertEquals(2, list.onlineMembers("FRIEND").size());
+        assertEquals(1, list.onlineMembers("two").size());
+        assertEquals(PresenceRepository.State.ONLINE, list.stateFor("", "FriendTwo"));
+    }
+
+    @Test public void serverFailureWithEmbeddedListIsNotAFreshResponse() {
+        PresenceRepository source = new PresenceRepository(url -> "{\"ok\":false,\"friends\":["+PRIVATE_FRIEND+"]}");
+        assertFalse(source.fetchFriends("br","owner").available);
+    }
 }

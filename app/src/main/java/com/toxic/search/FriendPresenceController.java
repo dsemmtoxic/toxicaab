@@ -24,6 +24,9 @@ final class FriendPresenceController {
     private String pageKey = "";
     private String friendsHotel = "", friendsOwnerId = "";
     private boolean friendsInFlight;
+    private View filteredContent;
+    private Runnable refreshFiltered;
+    private long filteredAt;
     private long friendsCheckedAt;
     private PresenceRepository.FriendsSnapshot currentFriends;
 
@@ -62,7 +65,9 @@ final class FriendPresenceController {
             pageKey = key;
             friendsHotel = hotel;
             friendsOwnerId = cleanOwnerId;
-            if (ownerChanged) resetFriends();
+            filteredContent = null;
+            refreshFiltered = null;
+            resetFriends();
         } else {
             for (Entry entry : entries.values()) { entry.card = null; entry.listener = null; }
         }
@@ -79,16 +84,23 @@ final class FriendPresenceController {
         entry.card = card;
         entry.listener = listener;
         if (SystemClock.elapsedRealtime() - entry.checkedAt >= INTERVAL_MS) entry.state = PresenceRepository.State.UNKNOWN;
+        if (currentFriends != null && SystemClock.elapsedRealtime() - friendsCheckedAt < INTERVAL_MS) {
+            PresenceRepository.State listed = currentFriends.stateFor(id, nick);
+            if (listed != PresenceRepository.State.UNKNOWN) {
+                entry.state = listed;
+                entry.checkedAt = friendsCheckedAt;
+            }
+        }
         listener.changed(entry.state);
         requestSoon();
     }
 
-    void useSnapshot(PresenceRepository.FriendsSnapshot snapshot, long checkedAt) {
-        if (snapshot == null || !snapshot.available || checkedAt <= friendsCheckedAt
-                || SystemClock.elapsedRealtime() - checkedAt >= INTERVAL_MS) return;
-        resetFriends();
-        currentFriends = snapshot;
-        friendsCheckedAt = checkedAt;
+    // The filtered page owns its snapshot, including the empty-result case.
+    void watchFiltered(View content, long checkedAt, Runnable refresh) {
+        filteredContent = content;
+        filteredAt = checkedAt;
+        refreshFiltered = refresh;
+        requestSoon();
     }
 
     void resume() {
@@ -136,6 +148,13 @@ final class FriendPresenceController {
     private void refreshVisible() {
         final int requestGeneration = generation;
         long now = SystemClock.elapsedRealtime();
+        if (filteredContent != null && refreshFiltered != null
+                && now - filteredAt >= INTERVAL_MS && filteredContent.getGlobalVisibleRect(new Rect())) {
+            Runnable refresh = refreshFiltered;
+            refreshFiltered = null;
+            refresh.run();
+            return;
+        }
         ArrayList<Entry> due = new ArrayList<>();
         for (Entry entry : new ArrayList<>(entries.values())) {
             if (entry.card == null || !entry.card.isAttachedToWindow() || !entry.card.isShown()
@@ -164,6 +183,14 @@ final class FriendPresenceController {
                         friendsInFlight = false;
                         friendsCheckedAt = SystemClock.elapsedRealtime();
                         currentFriends = result;
+                        // Apply the same response to the whole page, even below the fold.
+                        for (Entry e : entries.values()) {
+                            PresenceRepository.State state = result.stateFor(e.id, e.nick);
+                            if (state == PresenceRepository.State.UNKNOWN) continue;
+                            e.checkedAt = friendsCheckedAt;
+                            e.state = state;
+                            if (e.listener != null) e.listener.changed(state);
+                        }
                         refreshVisible();
                     });
                 });
@@ -188,8 +215,10 @@ final class FriendPresenceController {
                     if (closed || !foreground || generation != requestGeneration) return;
                     entry.inFlight = false;
                     entry.checkedAt = SystemClock.elapsedRealtime();
-                    entry.state = result.state;
-                    if (entry.listener != null) entry.listener.changed(result.state);
+                    PresenceRepository.State latest = currentFriends == null
+                            ? PresenceRepository.State.UNKNOWN : currentFriends.stateFor(entry.id, entry.nick);
+                    entry.state = latest == PresenceRepository.State.UNKNOWN ? result.state : latest;
+                    if (entry.listener != null) entry.listener.changed(entry.state);
                 });
             });
         }

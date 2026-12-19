@@ -1528,7 +1528,7 @@ public class MainActivity extends Activity {
     private void resumeMainActivity() {
         armVerificationTimeout();
         friendPresence.resume();
-        if (profileCollections != null) profileCollections.refreshOnlineFriendsAfterPause();
+        if (profileCollections != null) profileCollections.refreshFilteredFriends();
         if (!accessProbeRunning) requestAccessGateCheck();
         checkHabbodexAvailability();
         updateReconnectButton();
@@ -10326,7 +10326,19 @@ public class MainActivity extends Activity {
         java.util.function.Consumer<Boolean> redrawFriendsPage;
         PresenceRepository.FriendsSnapshot officialOnlinePresence;
         long officialOnlineCheckedAt;
-        boolean officialOnlineLoading;
+        Future<?> onlineRequest;
+        int onlineGeneration;
+
+        void cancelOnlineRequest() {
+            onlineGeneration++;
+            if (onlineRequest != null) onlineRequest.cancel(true);
+            onlineRequest = null;
+        }
+
+        void invalidateOnline() {
+            cancelOnlineRequest();
+            officialOnlinePresence = null;
+        }
         HabbodexProfilePage.Rarity rarity = HabbodexProfilePage.Rarity.ANY;
         HabbodexProfilePage.Sort sort = HabbodexProfilePage.Sort.LATEST;
 
@@ -10418,33 +10430,28 @@ public class MainActivity extends Activity {
         }
 
         void loadOfficialOnlineFriends() {
-            if (!active() || !appInForeground || officialOnlineLoading || profile.uniqueId.isEmpty()) return;
+            if (!active() || !appInForeground || onlineRequest != null) return;
             String hotel = profile.hotelKey, id = profile.uniqueId;
-            officialOnlineLoading = true;
-            profileRequestsExecutor.execute(() -> {
+            int generation = ++onlineGeneration;
+            onlineRequest = profileRequestsExecutor.submit(() -> {
                 PresenceRepository.FriendsSnapshot fresh = new PresenceRepository().fetchFriends(hotel, id);
                 runOnUiThread(() -> {
-                    if (!active()) return;
-                    officialOnlineLoading = false;
+                    if (!active() || generation != onlineGeneration) return;
+                    onlineRequest = null;
+                    // A metadata failure must not block later presence refreshes.
+                    if (friends.failed) friends.failed = false;
                     officialOnlinePresence = fresh;
                     officialOnlineCheckedAt = SystemClock.elapsedRealtime();
-                    if (profile.officialOnly && friendsOnlineOnly && friends.redraw != null) friends.redraw.run();
+                    if (friendsOnlineOnly && friends.redraw != null) friends.redraw.run();
                 });
             });
         }
 
-        void refreshOnlineFriendsAfterPause() {
-            if (!friendsOnlineOnly || profile.friendsTabShowingRemoved || friends.redraw == null) return;
-            long now = SystemClock.elapsedRealtime();
-            if (profile.officialOnly && officialOnlinePresence != null
-                    && now - officialOnlineCheckedAt >= FriendPresenceController.INTERVAL_MS) {
-                officialOnlinePresence = null;
-                friends.redraw.run();
-            } else if (!profile.officialOnly && friends.loaded
-                    && now - friends.loadedAtMs >= FriendPresenceController.INTERVAL_MS) {
-                friends.reset();
-                friends.redraw.run();
-            }
+        void refreshFilteredFriends() {
+            if (!active() || !friendsOnlineOnly || profile.friendsTabShowingRemoved || friends.redraw == null) return;
+            // Keep the displayed grid until the new response is ready.
+            cancelOnlineRequest();
+            loadOfficialOnlineFriends();
         }
 
         JSONObject saveForResume() throws JSONException {
@@ -10688,6 +10695,7 @@ public class MainActivity extends Activity {
             addCollectionSearch(card, R.string.profile_friend_search_hint, collections.friendDraft, collections.friendSearch,
                     value -> collections.friendDraft = value, term -> {
                         if (term.equals(collections.friendSearch)) return;
+                        collections.invalidateOnline();
                         collections.friendSearch = term;
                         collections.friends.reset();
                         collections.removedFriends.reset();
@@ -10707,36 +10715,101 @@ public class MainActivity extends Activity {
                     && (removedSelected ? !collections.friendSearch.isEmpty() : filteringCurrent);
             ProfileItems matches = removedSelected ? collections.removedFriends : collections.friends;
             ArrayList<JSONObject> data = removedSelected ? profile.oldFriends : profile.friends;
-            boolean officialOnline = profile.officialOnly && collections.friendsOnlineOnly;
-            PresenceRepository.FriendsSnapshot knownPresence = officialOnline ? collections.officialOnlinePresence : null;
-            if (profile.officialOnly && filteringCurrent) {
-                if (!officialOnline || knownPresence != null) {
-                    data = OfficialProfileFilters.friends(data, collections.friendSearch, officialOnline, knownPresence);
-                }
+            boolean officialOnline = !removedSelected && collections.friendsOnlineOnly;
+            PresenceRepository.FriendsSnapshot knownPresence = collections.officialOnlinePresence;
+            if (officialOnline && knownPresence != null) {
+                data = knownPresence.onlineMembers(collections.friendSearch);
+                data.removeIf(this::resolveBannedFromHistoricalData);
+            } else if (profile.officialOnly && filteringCurrent) {
+                data = OfficialProfileFilters.friends(data, collections.friendSearch, false);
             }
             int currentCount = profile.officialOnly ? data.size() : Math.max(profile.friendsTotal, profile.friends.size());
-            if (officialOnline && (knownPresence == null || !knownPresence.available)) currentCount = -1;
-            if (filteringCurrent && remoteAvailable && (!removedSelected || collections.friends.loaded)) {
+            if (officialOnline) {
+                currentCount = knownPresence == null || !knownPresence.available ? -1 : data.size();
+            } else if (filteringCurrent && remoteAvailable && !removedSelected) {
                 currentCount = collections.friends.loaded ? collections.friends.count() : -1;
             }
             current.setText(collectionTitle(R.string.friends, currentCount));
             selectCollectionTab(current, !removedSelected);
             selectCollectionTab(removed, removedSelected);
             online.setVisibility(removedSelected ? View.GONE : View.VISIBLE);
-            clearGalleryImages(content);
-            content.removeAllViews();
-            if (!HabbodexProfilePage.validFriendSearch(collections.friendSearch)) {
+            boolean validSearch = HabbodexProfilePage.validFriendSearch(collections.friendSearch);
+            if (!officialOnline || !validSearch || knownPresence == null || !knownPresence.available) {
+                // During the first lookup or a failure, keep the space taken by the previous grid.
+                int previousHeight = officialOnline && validSearch ? content.getHeight() : 0;
+                clearGalleryImages(content);
+                content.removeAllViews();
+                content.setTag(null);
+                content.setMinimumHeight(previousHeight);
+            }
+            if (!validSearch) {
                 content.addView(centerNote(tr(R.string.profile_friend_search_minimum,
                         HabbodexProfilePage.FRIEND_SEARCH_MIN_LENGTH)));
                 return;
             }
-            if (officialOnline && (knownPresence == null || !knownPresence.available)) {
-                if (knownPresence == null || collections.officialOnlineLoading) {
-                    collectionProgress(content);
-                    collections.loadOfficialOnlineFriends();
-                } else collectionFailure(content, () -> {
-                    collections.officialOnlinePresence = null;
-                    redraw[0].run();
+            if (officialOnline) {
+                if (knownPresence == null || !knownPresence.available) {
+                    friendPresence.beginPage("filtered-loading:" + activeSearchToken);
+                    if (knownPresence == null) {
+                        collectionProgress(content);
+                        collections.loadOfficialOnlineFriends();
+                    } else collectionFailure(content, () -> {
+                        collections.invalidateOnline();
+                        redraw[0].run();
+                    });
+                    return;
+                }
+                // Use already loaded friendship dates first. Only request additional
+                // HabboDex pages for missing dates, never to decide who is online.
+                FriendshipDates dates = new FriendshipDates(this::habboUniqueIdFromRecord);
+                dates.include(profile.friends);
+                dates.include(matches.items);
+                int missing = dates.apply(data, value -> {
+                    Date parsed = parseHabboDate(value);
+                    return parsed == null ? 0L : parsed.getTime();
+                });
+                OnlineFriendPage grid = new OnlineFriendPage(data.size(), profile.friendsTabPage, perPage);
+                int page = grid.page, pages = grid.pages;
+                if (missing > 0 && remoteAvailable && !matches.loading && !matches.failed) {
+                    if (matches.next == 0 && collections.officialOnlineCheckedAt - matches.loadedAtMs
+                            >= FriendPresenceController.INTERVAL_MS) matches.reset();
+                    if (matches.next > 0 && (matches.next == 1 || data.size() - missing < grid.end)
+                            && matches.next <= loadedPages(data.size(), matches.section.limit) + 1) {
+                        collections.load(matches, page, perPage);
+                    }
+                }
+                profile.friendsTabPage = page;
+                String signature = grid.signature(data, collections.friendSearch);
+                if (pages == 1 || signature.equals(content.getTag())) {
+                    // A refresh may have removed the requested page before it could be drawn.
+                    ProfilePagePosition pending = collections.pagePosition;
+                    if (pending != null && pending.section == ProfilePageSection.FRIENDS
+                            && pending.pendingFooter == null) collections.pagePosition = null;
+                }
+                if (signature.equals(content.getTag())) {
+                    watchOnlineFriends(content, collections);
+                    return;
+                }
+                boolean transitioning = content.getTag() != null;
+                clearGalleryImages(content);
+                content.removeAllViews();
+                content.setMinimumHeight(0);
+                content.setTag(signature);
+                renderFriendsPage(content, data, page, perPage, false, profile.uniqueId);
+                if (transitioning && animationsEnabled()) {
+                    for (int i = 0; i < content.getChildCount(); i++) {
+                        View row = content.getChildAt(i);
+                        row.setAlpha(.72f);
+                        row.animate().alpha(1f).setDuration(135).start();
+                    }
+                }
+                // Anchor only user-initiated page changes, just like the unfiltered list.
+                addCollectionPager(content, page, pages, page < pages, ProfilePageSection.FRIENDS, selected -> {
+                    profile.friendsTabPage = selected;
+                    collections.refreshFilteredFriends();
+                    // Navigate immediately only within the current, still fresh response.
+                    if (SystemClock.elapsedRealtime() - collections.officialOnlineCheckedAt
+                            < FriendPresenceController.INTERVAL_MS) redraw[0].run();
                 });
                 return;
             }
@@ -10807,8 +10880,7 @@ public class MainActivity extends Activity {
         removed.setOnClickListener(v -> selectFriendTab(profile, true, redraw[0]));
         online.setOnCheckedChangeListener((button, checked) -> {
             collections.friendsOnlineOnly = checked;
-            if (checked && SystemClock.elapsedRealtime() - collections.officialOnlineCheckedAt
-                    >= FriendPresenceController.INTERVAL_MS) collections.officialOnlinePresence = null;
+            collections.invalidateOnline();
             collections.friends.reset();
             collections.friendSearch = collections.friendDraft.trim();
             collections.removedFriends.reset();
@@ -10823,12 +10895,20 @@ public class MainActivity extends Activity {
     private void selectFriendTab(ProfileResult profile, boolean removed, Runnable redraw) {
         if (profile.friendsTabShowingRemoved == removed) return;
         friendPresence.beginPage("friend-tab:" + activeSearchToken + ":" + removed);
+        profileCollections.invalidateOnline();
         profile.friendsTabSelectionTouched = true;
         profile.friendsTabShowingRemoved = removed;
         profile.friendsTabPage = 1;
         profileCollections.pendingFriendsPage = 0;
         profileCollections.pagePosition = null;
         redraw.run();
+    }
+
+    private void watchOnlineFriends(View content, ProfileCollections collections) {
+        friendPresence.watchFiltered(content, collections.officialOnlineCheckedAt, () -> {
+            if (collections.active() && collections.friendsOnlineOnly && !collections.profile.friendsTabShowingRemoved)
+                collections.loadOfficialOnlineFriends();
+        });
     }
 
     private void renderFriendsPage(LinearLayout content, ArrayList<JSONObject> data, int page, int per, boolean removed, String ownerId) {
@@ -10838,11 +10918,14 @@ public class MainActivity extends Activity {
         friendPresence.beginPage(activeSearchToken + ":" + currentHotelKey + ":" + removed + ":" + page
                         + ":" + onlineOnly + ":" + search,
                 currentHotelKey, removed ? "" : ownerId);
-        if (!removed && onlineOnly && collections.profile.officialOnly) {
-            friendPresence.useSnapshot(collections.officialOnlinePresence, collections.officialOnlineCheckedAt);
-        }
+        if (!removed && onlineOnly) watchOnlineFriends(content, collections);
         if (data.isEmpty()) { content.addView(centerNote(removed ? t(R.string.no_removed_friend_found) : t(R.string.no_friend_found))); return; }
         int start = Math.max(0, (page-1)*per), end = Math.min(data.size(), start+per);
+        if (!removed && onlineOnly) {
+            OnlineFriendPage grid = new OnlineFriendPage(data.size(), page, per);
+            start = grid.start;
+            end = grid.end;
+        }
         for (int i=start; i<end; i+=2) {
             LinearLayout row = new LinearLayout(this); row.setOrientation(LinearLayout.HORIZONTAL); content.addView(row, lp(-1, -2, 0, 0, 0, 12));
             View second = i + 1 < end ? friendCard(data.get(i + 1), removed) : new Space(this);
@@ -10877,7 +10960,7 @@ public class MainActivity extends Activity {
         String nick = firstText(f, "name", "username", "habboName");
         String n = nick.isEmpty() ? t(R.string.profile) : nick;
         String fig = firstText(f, "figureString", "habboFigure", "figure", "look", "avatarFigureString");
-        String fid = firstText(f, "uniqueId", "id", "habboId");
+        String fid = firstText(f, "uniqueId", "habboId", "id");
         String date = member ? "" : removed
                 ? firstText(f, "removedAt", "leftAt", "date", "creationTime", "friendSince", "createdAt")
                 : firstText(f, "creationTime", "friendSince", "addedAt", "createdAt", "date");
@@ -10927,6 +11010,9 @@ public class MainActivity extends Activity {
                 Boolean online=optBoolNullable(f,"online","isOnline");
                 showPresence.changed(online==null?PresenceRepository.State.UNKNOWN:
                         online?PresenceRepository.State.ONLINE:PresenceRepository.State.OFFLINE);
+            } else if (!removed && profileCollections != null && profileCollections.friendsOnlineOnly
+                    && profileCollections.officialOnlinePresence != null) {
+                showPresence.changed(profileCollections.officialOnlinePresence.stateFor(fid, nick));
             } else if (!fid.isEmpty() || !nick.isEmpty()) friendPresence.bind(card, hotel, fid, nick, showPresence);
             else showPresence.changed(PresenceRepository.State.UNKNOWN);
         }
@@ -12330,7 +12416,7 @@ public class MainActivity extends Activity {
         nm.setIncludeFontPadding(true);
         texts.addView(nm);
         if (previous != null && !oldName.isEmpty()) {
-            TextView old = habboText(t(R.string.old_nick) + " · " + oldName, 12, false);
+            TextView old = habboText(t(R.string.old_nick) + ": " + oldName, 12, false);
             old.setTextColor(themeMutedColor());
             old.setIncludeFontPadding(true);
             texts.addView(old);
@@ -12348,7 +12434,7 @@ public class MainActivity extends Activity {
         }
         String lastAccess = niceDate(firstText(user, "lastAccessTime", "lastLoginTime", "lastOnline", "lastVisit"));
         if (!lastAccess.isEmpty() && !"—".equals(lastAccess)) {
-            TextView access = text(t(R.string.last_access) + " · " + lastAccess, 11, themeMutedColor(), false);
+            TextView access = text(t(R.string.last_access) + ": " + lastAccess, 11, themeMutedColor(), false);
             access.setIncludeFontPadding(true);
             texts.addView(access);
         }
@@ -18242,6 +18328,8 @@ public class MainActivity extends Activity {
         return ProfileSnapshots.forDisplay(source);
     }
 
+    // API 33+ gestures are handled separately by BackNavigationController.install().
+    @android.annotation.SuppressLint("GestureBackNavigation")
     @Override public void onBackPressed() {
         if (!handleAppBack()) super.onBackPressed();
     }
@@ -18838,9 +18926,9 @@ public class MainActivity extends Activity {
         ImageButton newsButton=new ImageButton(this);
         newsButton.setContentDescription(t(R.string.news_title));
         newsButton.setBackground(ripple(new ColorDrawable(Color.TRANSPARENT)));
-        newsButton.setPadding(dp(5),dp(5),dp(5),dp(5));
+        newsButton.setPadding(dp(9),dp(9),dp(9),dp(9));
         newsButton.setScaleType(ImageView.ScaleType.FIT_CENTER);
-        newsButton.setImageDrawable(new ToxicIcons("news_bell",accentTextColor()));
+        newsButton.setImageDrawable(new ToxicIcons("bell",accentTextColor()));
         newsButton.setOnClickListener(v->showFavoriteNews(dialog));
         newsBar.addView(newsButton,new LinearLayout.LayoutParams(dp(48),dp(48)));
         wrap.addView(newsBar,lp(-1,-2,0,0,0,12));
@@ -20632,11 +20720,19 @@ public class MainActivity extends Activity {
         col.setPadding(dp(16),dp(16),dp(16),dp(16));
         col.setBackground(round(dialogFillColor(),dp(18),dialogStrokeColor(),1));
         col.addView(text(t(R.string.news_title),20,primaryTextColor(),true));
-        ScrollView scroll=new ScrollView(this);
+        ScrollView scroll=new ScrollView(this){
+            @Override protected void onMeasure(int width, int height){
+                int cap=(int)(getResources().getDisplayMetrics().heightPixels*.48f);
+                if(MeasureSpec.getMode(height)!=MeasureSpec.UNSPECIFIED)cap=Math.min(cap,MeasureSpec.getSize(height));
+                super.onMeasure(width,MeasureSpec.makeMeasureSpec(cap,MeasureSpec.AT_MOST));
+            }
+        };
         LinearLayout list=new LinearLayout(this);
         list.setOrientation(LinearLayout.VERTICAL);
         scroll.addView(list); tintScrollBar(scroll);
-        col.addView(scroll,new LinearLayout.LayoutParams(-1,0,1));
+        LinearLayout.LayoutParams newsLayout=new LinearLayout.LayoutParams(-1,-2);
+        newsLayout.setMargins(0,dp(14),0,dp(6));
+        col.addView(scroll,newsLayout);
         SharedPreferences.Editor read=news().edit();
         for(ProfileHistoryItem item:favoriteProfiles)try{
             String key=favoriteKey(item);
@@ -20647,8 +20743,42 @@ public class MainActivity extends Activity {
             if((mask&1)!=0)changes.add("Nick");
             if((mask&2)!=0)changes.add(t(R.string.news_motto));
             if((mask&4)!=0)changes.add(t(R.string.news_look));
-            actionRow(list,o.optString("name",item.nick)+"  ·  "+hotelLabel(item.hotelKey)+"\n"+TextUtils.join(" • ",changes),
-                ()->{d.dismiss();openProfileListItem(item,parent);});
+            String nick=o.optString("name",item.nick);
+            LinearLayout row=new LinearLayout(this);
+            row.setGravity(Gravity.CENTER_VERTICAL);
+            row.setPadding(dp(10),dp(12),dp(14),dp(12));
+            int fill=ColorUtils.compositeColors(adjustAlpha(accentTextColor(),.08f),dialogFillColor());
+            row.setBackground(ripple(round(fill,dp(14),dialogStrokeColor(),1)));
+            ImageView head=new ImageView(this);
+            head.setScaleType(ImageView.ScaleType.FIT_CENTER);
+            row.addView(head,lp(dp(52),dp(52),0,0,10,0));
+            LinearLayout body=new LinearLayout(this);
+            body.setOrientation(LinearLayout.VERTICAL);
+            row.addView(body,new LinearLayout.LayoutParams(0,-2,1));
+            LinearLayout top=new LinearLayout(this);
+            top.setGravity(Gravity.CENTER_VERTICAL);
+            TextView name=habboText(nick,16,true);
+            name.setMaxLines(1);
+            name.setEllipsize(TextUtils.TruncateAt.END);
+            top.addView(name,new LinearLayout.LayoutParams(0,-2,1));
+            ImageView flag=new ImageView(this);
+            flag.setImageDrawable(new HotelFlagDrawable(item.hotelKey));
+            flag.setContentDescription(hotelLabel(item.hotelKey));
+            top.addView(flag,lp(dp(24),dp(16),8,0,0,0));
+            body.addView(top);
+            body.addView(text(TextUtils.join(", ",changes),13,accentTextColor(),true),lp(-1,-2,0,3,0,0));
+            String motto=o.optString("motto","").trim();
+            if((mask&2)!=0 && !motto.isEmpty()){
+                TextView preview=habboText(motto,13,false);
+                preview.setTextColor(themeMutedColor());
+                preview.setMaxLines(2);
+                preview.setEllipsize(TextUtils.TruncateAt.END);
+                body.addView(preview,lp(-1,-2,0,4,0,0));
+            }
+            row.setOnClickListener(v->{d.dismiss();openProfileListItem(item,parent);});
+            list.addView(row,lp(-1,-2,0,0,0,10));
+            loadNearViewport(head,scroll,()->loadHeadImageForKnownProfile(head,
+                    o.optString("figureString",item.figure),o.optString("uniqueId",item.uniqueId),nick,item.hotelKey));
             read.putString(key,o.put("changes",0).toString());
         }catch(JSONException ignored){}
         if(list.getChildCount()==0)list.addView(centerNote(t(R.string.news_empty)));
@@ -20657,7 +20787,7 @@ public class MainActivity extends Activity {
         showProfileDetailDialog(d,col);
         d.getWindow().setBackgroundDrawable(new ColorDrawable(Color.TRANSPARENT));
         d.getWindow().setLayout(Math.min(dp(440),getResources().getDisplayMetrics().widthPixels-dp(32)),
-            (int)(getResources().getDisplayMetrics().heightPixels*.66));
+            ViewGroup.LayoutParams.WRAP_CONTENT);
         read.apply();
     }
 

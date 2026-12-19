@@ -5,6 +5,7 @@ import org.json.JSONObject;
 import org.json.JSONTokener;
 import java.net.URLEncoder;
 import java.util.HashMap;
+import java.util.ArrayList;
 import java.util.Locale;
 
 /** Current official presence, independent of historical friendship records. */
@@ -83,6 +84,7 @@ final class PresenceRepository {
         if (payload instanceof JSONArray) return (JSONArray) payload;
         if (!(payload instanceof JSONObject) || depth > 3) return null;
         JSONObject object = (JSONObject) payload;
+        if (!object.optBoolean("ok", true) || !object.isNull("error") || object.optInt("status") >= 400) return null;
         for (String key : new String[]{"friends", "data", "items", "result", "results"}) {
             JSONArray result = friendsArray(object.opt(key), depth + 1);
             if (result != null) return result;
@@ -92,6 +94,12 @@ final class PresenceRepository {
 
     static final class FriendsSnapshot {
         final boolean available;
+        private final ArrayList<JSONObject> members = new ArrayList<>();
+
+        ArrayList<JSONObject> onlineMembers(String query) {
+            return OfficialProfileFilters.friends(members, query, true, this);
+        }
+
         private final HashMap<String, FriendState> byId = new HashMap<>();
         private final HashMap<String, FriendState> byName = new HashMap<>();
 
@@ -104,6 +112,10 @@ final class PresenceRepository {
                 FriendState friend = new FriendState(identity(record, "uniqueId", "habboId", "id"),
                         readState(record));
                 String name = identity(record, "name", "username", "habboName");
+                if (friend.id.isEmpty() && name.isEmpty()) continue;
+                if (friend.id.isEmpty() ? !byName.containsKey(name) : !byId.containsKey(friend.id)) {
+                    members.add(record);
+                }
                 if (!friend.id.isEmpty()) byId.put(friend.id, friend);
                 if (!name.isEmpty()) byName.put(name, friend);
             }

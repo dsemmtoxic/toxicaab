@@ -14,7 +14,7 @@ final class OfficialProfileFilters {
         String term = query.toLowerCase(Locale.ROOT);
         ArrayList<JSONObject> matches = new ArrayList<>();
         for (JSONObject friend : records) {
-            if (contains(friend, "name", term) && (!onlineOnly || isOnline(friend, freshPresence))) {
+            if (friend != null && PresenceRepository.identity(friend,"name","username","habboName").contains(term) && (!onlineOnly || isOnline(friend, freshPresence))) {
                 matches.add(friend);
             }
         }
